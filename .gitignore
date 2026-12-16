@@ -1,0 +1,13 @@
+# secrets
+.env
+
+# python
+__pycache__/
+*.pyc
+
+# runtime state
+.agili_notes.json
+
+# editor / scratch files
+.vscode/
+my_day.txt
