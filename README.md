@@ -1,6 +1,6 @@
-# AgiliCLI
+# ***Agili-CLI***
 
-A homemade Python AI CLI. It has built-in tools and a custom-made context window.
+Agili-CLI is a homemade harness CLI for AI models, proven to be extremely lightweight and optimized through rigorous benchmarks while being **free**.
 >Made to be customizable, go wild.
 ## How to use
 
