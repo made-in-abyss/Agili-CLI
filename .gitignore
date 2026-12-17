@@ -5,3 +5,4 @@ __pycache__/
 .agili_notes.json
 .vscode/
 chats/
+dist/

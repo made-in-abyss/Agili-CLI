@@ -13,6 +13,9 @@ from skill import SKILL_SCHEMAS, SKILL_REGISTRY, skill_index
 ALL_SCHEMAS = TOOL_SCHEMAS + SKILL_SCHEMAS
 ALL_REGISTRY = {**TOOL_REGISTRY, **SKILL_REGISTRY}
 from settings import get_setting
+_APP_ENV = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+if os.path.exists(_APP_ENV):
+    load_dotenv(_APP_ENV, override=True)
 load_dotenv(override=True)
 INITIALIZED = False
 if not get_setting().get("env_key") or not os.getenv(get_setting()["env_key"]):
