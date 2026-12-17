@@ -57,7 +57,7 @@ def skill_index() -> str:
     ensure_skill_dir()
     lines = ["Available skills (call `load_skill` before following one):"]
     for fn in sorted(os.listdir(SKILL_DIR)):
-        if fn.endswith(".md"):
+        if fn.endswith(".md") and fn.lower() != "readme.md":
             name = fn[:-3]
             desc, _ = _parse_skill(os.path.join(SKILL_DIR, fn))
             lines.append(f"- {name}: {desc}")
