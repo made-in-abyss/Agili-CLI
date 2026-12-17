@@ -101,17 +101,24 @@ def read_prompt_with_dropdown(prompt_text: str, prompt_visible_len: int, complet
     scroll = 0
     dismissed = False
     rendered_rows = 0
+    prev_cursor_row = 0
     hist_idx = len(_INPUT_HISTORY)
     draft = ""
     max_visible = 8
 
-    def clear_dropdown():
-        nonlocal rendered_rows
-        if rendered_rows > 0:
-            for _ in range(rendered_rows):
-                sys.stdout.write(f"\n\r{CLEAR_LINE}")
-            sys.stdout.write(f"\033[{rendered_rows}A")
-            rendered_rows = 0
+    def _cols() -> int:
+        return max(40, shutil.get_terminal_size((100, 24)).columns)
+
+    def _end_row(total_len: int, cols: int) -> int:
+        return (total_len - 1) // cols if total_len > 0 else 0
+
+    def reset_prompt_area():
+        nonlocal rendered_rows, prev_cursor_row
+        if prev_cursor_row > 0:
+            sys.stdout.write(f"\033[{prev_cursor_row}A")
+        sys.stdout.write("\r\033[J")
+        rendered_rows = 0
+        prev_cursor_row = 0
 
     def get_items():
         if dismissed or not buf.startswith("/"):
@@ -119,11 +126,13 @@ def read_prompt_with_dropdown(prompt_text: str, prompt_visible_len: int, complet
         return completion_fn(buf) or []
 
     def render():
-        nonlocal selected, scroll, rendered_rows
-        cols = max(40, shutil.get_terminal_size((100, 24)).columns)
-        clear_dropdown()
-        sys.stdout.write(f"\r{CLEAR_LINE}{prompt_text}{buf}")
+        nonlocal selected, scroll, rendered_rows, prev_cursor_row
+        cols = _cols()
+        reset_prompt_area()
+        sys.stdout.write(f"\r{prompt_text}{buf}")
 
+        total_len = prompt_visible_len + len(buf)
+        end_row = _end_row(total_len, cols)
         items = get_items()
         if items:
             if selected >= len(items):
@@ -157,8 +166,20 @@ def read_prompt_with_dropdown(prompt_text: str, prompt_visible_len: int, complet
             sys.stdout.write(f"\033[{len(rows)}A")
             rendered_rows = len(rows)
 
-        col = max(1, prompt_visible_len + cursor + 1)
-        sys.stdout.write(f"\r\033[{col}G")
+        cursor_pos = prompt_visible_len + cursor
+        if cursor == len(buf):
+            target_row = end_row
+            if items:
+                end_col = ((total_len - 1) % cols) + 1 if total_len > 0 else 0
+                sys.stdout.write(f"\r\033[{min(cols, end_col + 1)}G")
+        else:
+            target_row = cursor_pos // cols
+            target_col = cursor_pos % cols
+            up = end_row - target_row
+            if up > 0:
+                sys.stdout.write(f"\033[{up}A")
+            sys.stdout.write(f"\r\033[{target_col + 1}G")
+        prev_cursor_row = target_row
         sys.stdout.flush()
 
     render()
@@ -210,14 +231,14 @@ def read_prompt_with_dropdown(prompt_text: str, prompt_visible_len: int, complet
             continue
 
         if ch == "\x03":  # Ctrl+C
-            clear_dropdown()
-            sys.stdout.write(f"\r{CLEAR_LINE}{prompt_text}{buf}\n")
+            reset_prompt_area()
+            sys.stdout.write(f"\r{prompt_text}{buf}\n")
             sys.stdout.flush()
             raise KeyboardInterrupt
 
         if ch in ("\x04", "\x1a"):  # Ctrl+D / Ctrl+Z
-            clear_dropdown()
-            sys.stdout.write(f"\r{CLEAR_LINE}{prompt_text}{buf}\n")
+            reset_prompt_area()
+            sys.stdout.write(f"\r{prompt_text}{buf}\n")
             sys.stdout.flush()
             raise EOFError
 
@@ -244,6 +265,7 @@ def read_prompt_with_dropdown(prompt_text: str, prompt_visible_len: int, complet
 
         if ch in ("\r", "\n"):  # Enter
             items = get_items()
+            completed = False
             if items:
                 item = items[selected]
                 if buf.strip() != item["insert"].strip():
@@ -256,8 +278,12 @@ def read_prompt_with_dropdown(prompt_text: str, prompt_visible_len: int, complet
                         continue
                     buf = item["insert"]
                     cursor = len(buf)
-            clear_dropdown()
-            sys.stdout.write(f"\r{CLEAR_LINE}{prompt_text}{buf}\n")
+                    completed = True
+            if rendered_rows == 0 and cursor == len(buf) and not completed:
+                sys.stdout.write("\n")
+            else:
+                reset_prompt_area()
+                sys.stdout.write(f"\r{prompt_text}{buf}\n")
             sys.stdout.flush()
             if buf.strip() and (not _INPUT_HISTORY or _INPUT_HISTORY[-1] != buf):
                 _INPUT_HISTORY.append(buf)
@@ -275,6 +301,14 @@ def read_prompt_with_dropdown(prompt_text: str, prompt_visible_len: int, complet
             continue
 
         if ch.isprintable():
+            # Fast append when typing/pasting at the end without an active slash dropdown
+            if cursor == len(buf) and rendered_rows == 0 and not (buf + ch).startswith("/"):
+                buf += ch
+                cursor += 1
+                prev_cursor_row = _end_row(prompt_visible_len + len(buf), _cols())
+                sys.stdout.write(ch)
+                sys.stdout.flush()
+                continue
             buf = buf[:cursor] + ch + buf[cursor:]
             cursor += 1
             selected = 0
