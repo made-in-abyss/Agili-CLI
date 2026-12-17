@@ -8,3 +8,10 @@ Agili-CLI is a homemade harness CLI for AI models, proven to be extremely lightw
 2. Install dependencies: `pip install -r requirements.txt`
 3. Create a `.env` file with `NVIDIA_KEY=your_key_here` (free key at https://build.nvidia.com) **IMPORTANT**
 4. Run `python main.py` on terminal *OR* just double click `agili-cli.bat`
+
+## OR
+
+1. Head to the 'release' section.
+2. Download the attached zip, then extract it anywhere.
+3. Run the `.exe`.
+4. To use Agili-CLI, simply open a terminal of a folder and type `agili-cli`.
