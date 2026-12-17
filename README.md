@@ -1,6 +1,8 @@
 # AgiliCLI
 
-A homemade Python CLI agent-first or something. It has built-in tools and a custom-made context window.
+A homemade Python CLI AI. It has built-in tools and a custom-made context window.
+The tools are genuinely well-built and are ready for exploitation.
+Everything here is customizable, go wild go crazy.
 
 ## How to use
 
