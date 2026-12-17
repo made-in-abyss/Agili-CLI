@@ -143,10 +143,10 @@ def _parse_sse_response(res) -> dict:
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
     tc_map: dict[int, dict] = {}
-    for raw_line in res.iter_lines(decode_unicode=True):
+    for raw_line in res.iter_lines(decode_unicode=False):
         if not raw_line:
             continue
-        line = raw_line.strip()
+        line = raw_line.decode("utf-8", errors="replace").strip()
         if not line.startswith("data:"):
             continue
         data_str = line[5:].strip()
@@ -272,6 +272,7 @@ class context_window:
                 if was_playing:
                     interface.play_animation()
                 return False
+            res.encoding = "utf-8"
             bot_content = (res.json()["choices"][0]["message"].get("content") or "").strip()
             if not bot_content:
                 return False
@@ -337,6 +338,7 @@ def chat(content="hi", tier=None, max_steps=None):
                     if use_stream or "text/event-stream" in ctype:
                         msg = _parse_sse_response(res)
                     else:
+                        res.encoding = "utf-8"
                         msg = res.json()["choices"][0]["message"]
                 tool_calls = msg.get("tool_calls")
                 if not tool_calls:
