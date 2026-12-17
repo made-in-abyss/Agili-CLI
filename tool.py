@@ -16,6 +16,7 @@ import time
 import typing
 
 import requests
+import interface
 from settings import get_setting
 
 SKIP_DIRS = frozenset({
@@ -77,9 +78,14 @@ def _clip(text: str, limit: int | None = None, tail_ratio: float = 0.0) -> str:
 def _confirm(action: str, preview: str = "") -> bool:
     if _allow_all():
         return True
-    block = f"\n{preview}" if preview else ""
-    ans = input(f"\n[CONFIRM] {action}{block}\nAllow? (y/N): ").strip().lower()
-    return ans in ("y", "yes")
+    was_playing = interface.stop_animation()
+    try:
+        block = f"\n{preview}" if preview else ""
+        ans = input(f"\n[CONFIRM] {action}{block}\nAllow? (y/N): ").strip().lower()
+        return ans in ("y", "yes")
+    finally:
+        if was_playing:
+            interface.play_animation()
 
 
 def _atomic_write(path: str, content: str, newline: str = "\n") -> None:
@@ -379,11 +385,12 @@ def fs_ops(
 ) -> str:
     try:
         if action == "list":
+            cap = max(1, int(max_items))
             items = [(n, os.path.isdir(os.path.join(path, n))) for n in os.listdir(path)]
             items.sort(key=lambda pair: (not pair[1], pair[0].lower()))
-            lines = [f"{n}/" if is_dir else n for n, is_dir in items[:max_items]]
-            if len(items) > max_items:
-                lines.append(f"... (+{len(items) - max_items} more)")
+            lines = [f"{n}/" if is_dir else n for n, is_dir in items[:cap]]
+            if len(items) > cap:
+                lines.append(f"... (+{len(items) - cap} more)")
             return "\n".join(lines) or "(empty directory)"
         if action == "info":
             st = os.stat(path)
@@ -574,8 +581,8 @@ def scratchpad(
         return f"Error: {ex}"
 
 
-@tool("Enable tool pack (git, web, util).")
-def load_pack(pack: typing.Literal["git", "web", "util"]) -> str:
+@tool("Enable tool pack (git, web, util, hw).")
+def load_pack(pack: typing.Literal["git", "web", "util", "hw"]) -> str:
     available = list_packs()
     if pack not in available:
         return f"Error: unknown pack '{pack}'. Available: {', '.join(sorted(available))}"
@@ -642,7 +649,14 @@ def fetch_url(url: str) -> str:
                 if total >= MAX_FETCH_BYTES:
                     capped = True
                     break
-            text = b"".join(chunks).decode(res.encoding or "utf-8", errors="replace")
+            raw = b"".join(chunks)
+            if "charset=" in ctype and res.encoding:
+                text = raw.decode(res.encoding, errors="replace")
+            else:
+                try:
+                    text = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    text = raw.decode(res.encoding or "utf-8", errors="replace")
             if "html" in ctype or (not ctype and "<html" in text[:500].lower()):
                 text = re.sub(r"<!--.*?-->", " ", text, flags=re.S)
                 text = re.sub(r"<(script|style|noscript|svg)[^>]*>.*?</\1>", " ", text, flags=re.S | re.I)
@@ -701,6 +715,253 @@ def _eval_node(node):
 def calc(expression: str) -> str:
     try:
         return str(_eval_node(ast.parse(expression, mode="eval").body))
+    except Exception as ex:
+        return f"Error: {ex}"
+
+
+def _run_proc(cmd: list[str], timeout: int = 15, extra_env: dict[str, str] | None = None) -> str:
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    if extra_env:
+        env.update(extra_env)
+    proc = subprocess.run(
+        cmd,
+        shell=False,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+    out = ((proc.stdout or "") + (f"\n[stderr]\n{proc.stderr}" if proc.stderr else "")).strip()
+    if proc.returncode:
+        return _clip(f"[exit {proc.returncode}] {out}" if out else f"[exit {proc.returncode}]")
+    return _clip(out or "(no output)")
+
+
+def _run_ps(script: str, timeout: int = 15, extra_env: dict[str, str] | None = None) -> str:
+    if platform.system() != "Windows":
+        return "Error: hw pack currently supports Windows only."
+    full = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " + script
+    return _run_proc(
+        ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", full],
+        timeout=timeout,
+        extra_env=extra_env,
+    )
+
+
+@tool("Hardware/USB/COM/driver inspection.", pack="hw")
+def hw_info(
+    category: typing.Literal["summary", "usb", "serial", "battery", "gpu", "disk", "drivers", "network"] = "summary",
+    filter: str = "",
+) -> str:
+    try:
+        extra_env = {"AGILI_FILTER": filter.strip()} if filter.strip() else None
+        if category == "summary":
+            ps = (
+                "$cpu = Get-CimInstance Win32_Processor | Select-Object -First 1 Name, NumberOfCores, NumberOfLogicalProcessors; "
+                "$cs = Get-CimInstance Win32_ComputerSystem | Select-Object TotalPhysicalMemory; "
+                "$os = Get-CimInstance Win32_OperatingSystem | Select-Object Caption, FreePhysicalMemory; "
+                "$gpu = (Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }) -join '; '; "
+                "$bat = Get-CimInstance Win32_Battery | Select-Object -First 1 EstimatedChargeRemaining, BatteryStatus; "
+                "$totGb = [math]::Round($cs.TotalPhysicalMemory / 1GB, 1); "
+                "$freeGb = [math]::Round($os.FreePhysicalMemory / 1MB, 1); "
+                "Write-Output \"OS: $($os.Caption)\"; "
+                "Write-Output \"CPU: $($cpu.Name) ($($cpu.NumberOfCores)C/$($cpu.NumberOfLogicalProcessors)T)\"; "
+                "Write-Output \"RAM: $freeGb GB free / $totGb GB total\"; "
+                "Write-Output \"GPU: $gpu\"; "
+                "if ($bat) { Write-Output \"Battery: $($bat.EstimatedChargeRemaining)% (status=$($bat.BatteryStatus))\" }"
+            )
+            return _run_ps(ps)
+        if category == "usb":
+            ps = (
+                "$f = $env:AGILI_FILTER; "
+                "$devs = Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like 'USB*' -or $_.Class -in @('USB','HIDClass','Bluetooth','Ports','DiskDrive') }; "
+                "if ($f) { $devs = $devs | Where-Object { $_.FriendlyName -like \"*$f*\" -or $_.InstanceId -like \"*$f*\" -or $_.Class -like \"*$f*\" } }; "
+                "$devs | Select-Object Status, Class, FriendlyName, InstanceId | Format-Table -AutoSize | Out-String -Width 240; "
+                "$vols = Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=2' | Select-Object DeviceID, VolumeName, @{N='GB';E={[math]::Round($_.Size/1GB,2)}}; "
+                "if ($vols) { Write-Output '--- Removable USB Drives ---'; $vols | Format-Table -AutoSize | Out-String -Width 160 }"
+            )
+            return _run_ps(ps, extra_env=extra_env)
+        if category == "serial":
+            ps = (
+                "$ports = Get-CimInstance Win32_SerialPort | Select-Object DeviceID, Name, Description, PNPDeviceID; "
+                "if ($ports) { $ports | Format-Table -AutoSize | Out-String -Width 240 } "
+                "else { "
+                "$reg = Get-ItemProperty 'HKLM:\\HARDWARE\\DEVICEMAP\\SERIALCOMM' -ErrorAction SilentlyContinue; "
+                "if ($reg) { $reg.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' } | ForEach-Object { \"$($_.Value): $($_.Name)\" } } "
+                "else { Write-Output '(no active serial/COM ports found)' } }"
+            )
+            return _run_ps(ps)
+        if category == "battery":
+            ps = (
+                "$b = Get-CimInstance Win32_Battery | Select-Object Name, EstimatedChargeRemaining, BatteryStatus, EstimatedRunTime; "
+                "if ($b) { $b | Format-List | Out-String } else { Write-Output '(no battery detected)' }"
+            )
+            return _run_ps(ps)
+        if category == "gpu":
+            ps = (
+                "Get-CimInstance Win32_VideoController | "
+                "Select-Object Name, DriverVersion, Status, @{N='VRAM_GB';E={[math]::Round($_.AdapterRAM/1GB,2)}}, CurrentHorizontalResolution, CurrentVerticalResolution | "
+                "Format-List | Out-String"
+            )
+            return _run_ps(ps)
+        if category == "disk":
+            ps = (
+                "Get-CimInstance Win32_DiskDrive | Select-Object Index, Model, InterfaceType, @{N='GB';E={[math]::Round($_.Size/1GB,1)}} | Format-Table -AutoSize | Out-String -Width 200; "
+                "Get-CimInstance Win32_LogicalDisk | Select-Object DeviceID, DriveType, VolumeName, @{N='FreeGB';E={[math]::Round($_.FreeSpace/1GB,1)}}, @{N='TotalGB';E={[math]::Round($_.Size/1GB,1)}} | Format-Table -AutoSize | Out-String -Width 200"
+            )
+            return _run_ps(ps)
+        if category == "drivers":
+            ps = (
+                "$f = $env:AGILI_FILTER; "
+                "$d = Get-CimInstance Win32_PnPSignedDriver | Where-Object { $_.DeviceName }; "
+                "if ($f) { $d = $d | Where-Object { $_.DeviceName -like \"*$f*\" -or $_.DriverVersion -like \"*$f*\" } }; "
+                "$d | Select-Object -First 60 DeviceName, DriverVersion, Manufacturer, DeviceClass | Format-Table -AutoSize | Out-String -Width 240"
+            )
+            return _run_ps(ps, extra_env=extra_env)
+        if category == "network":
+            ps = (
+                "$f = $env:AGILI_FILTER; "
+                "$n = Get-NetAdapter; "
+                "if ($f) { $n = $n | Where-Object { $_.Name -like \"*$f*\" -or $_.InterfaceDescription -like \"*$f*\" } }; "
+                "$n | Select-Object Name, InterfaceDescription, Status, LinkSpeed, MacAddress | Format-Table -AutoSize | Out-String -Width 240"
+            )
+            return _run_ps(ps, extra_env=extra_env)
+        return "Error: invalid category."
+    except Exception as ex:
+        return f"Error: {ex}"
+
+
+@tool("USB eject or PnP device enable/disable.", pack="hw")
+def hw_control(
+    action: typing.Literal["eject_usb", "enable_device", "disable_device"],
+    target: str,
+) -> str:
+    if platform.system() != "Windows":
+        return "Error: hw pack currently supports Windows only."
+    t = target.strip()
+    if not t:
+        return "Error: target is required."
+    try:
+        if action == "eject_usb":
+            m = re.fullmatch(r"([A-Za-z]):?", t)
+            if not m:
+                return "Error: target for eject_usb must be a drive letter like 'E:'."
+            drive = m.group(1).upper() + ":"
+            if not _confirm(f"Safely eject USB drive '{drive}'?"):
+                return "Cancelled by user."
+            ps = (
+                "$d = $env:AGILI_DRIVE; "
+                "$disk = Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='$d'\"; "
+                "if (-not $disk) { Write-Output \"Error: Drive $d not found.\"; exit 1 }; "
+                "if ($disk.DriveType -ne 2) { Write-Output \"Error: Drive $d is not a removable USB drive (DriveType=$($disk.DriveType)).\"; exit 1 }; "
+                "$sh = New-Object -ComObject Shell.Application; "
+                "$item = $sh.Namespace(17).ParseName($d); "
+                "if (-not $item) { Write-Output \"Error: Could not access $d in Shell.\"; exit 1 }; "
+                "$item.InvokeVerb('Eject'); "
+                "Write-Output \"Eject requested for $d.\""
+            )
+            return _run_ps(ps, extra_env={"AGILI_DRIVE": drive})
+
+        if action in ("enable_device", "disable_device"):
+            verb = "Enable" if action == "enable_device" else "Disable"
+            flag = "/enable-device" if action == "enable_device" else "/disable-device"
+            if not _confirm(f"{verb} PnP device '{t}'?"):
+                return "Cancelled by user."
+            out = _run_proc(["pnputil", flag, t], timeout=15)
+            if "[exit " in out and ("access" in out.lower() or "elevat" in out.lower() or "administrator" in out.lower()):
+                out += "\nNote: Windows requires running AgiliCLI as Administrator to enable/disable PnP devices."
+            return out
+
+        return "Error: invalid action."
+    except Exception as ex:
+        return f"Error: {ex}"
+
+
+@tool("Wi-Fi status, scan, profiles, connect/disconnect.", pack="hw")
+def wifi_ops(
+    action: typing.Literal["status", "scan", "profiles", "connect", "disconnect"],
+    profile: str = "",
+) -> str:
+    if platform.system() != "Windows":
+        return "Error: wifi_ops currently supports Windows only."
+    try:
+        if action == "status":
+            return _run_proc(["netsh", "wlan", "show", "interfaces"])
+        if action == "scan":
+            return _run_proc(["netsh", "wlan", "show", "networks", "mode=bssid"])
+        if action == "profiles":
+            return _run_proc(["netsh", "wlan", "show", "profiles"])
+        if action == "connect":
+            p = profile.strip()
+            if not p:
+                return "Error: profile name is required for connect."
+            if not _confirm(f"Connect Wi-Fi to profile '{p}'?"):
+                return "Cancelled by user."
+            return _run_proc(["netsh", "wlan", "connect", f"name={p}"])
+        if action == "disconnect":
+            if not _confirm("Disconnect current Wi-Fi connection?"):
+                return "Cancelled by user."
+            return _run_proc(["netsh", "wlan", "disconnect"])
+        return "Error: invalid action."
+    except Exception as ex:
+        return f"Error: {ex}"
+
+
+@tool("Serial/COM port list, read, send.", pack="hw")
+def serial_ops(
+    action: typing.Literal["list", "read", "send"],
+    port: str = "",
+    baud: int = 9600,
+    data: str = "",
+    timeout_ms: int = 1000,
+) -> str:
+    if platform.system() != "Windows":
+        return "Error: serial_ops currently supports Windows only."
+    try:
+        if action == "list":
+            return hw_info("serial")
+        p = port.strip().upper()
+        if not re.fullmatch(r"COM\d+", p):
+            return "Error: port must be like 'COM3'."
+        b = max(300, min(int(baud), 921600))
+        tms = max(100, min(int(timeout_ms), 5000))
+        if action == "send":
+            if not data:
+                return "Error: data is required for send."
+            if not _confirm(f"Send {len(data)} char(s) to {p} @ {b} baud?"):
+                return "Cancelled by user."
+        ps = (
+            "$sp = New-Object System.IO.Ports.SerialPort $env:AGILI_COM, ([int]$env:AGILI_BAUD), 'None', 8, 'One'; "
+            "$sp.ReadTimeout = [int]$env:AGILI_TIMEOUT; "
+            "$sp.WriteTimeout = [int]$env:AGILI_TIMEOUT; "
+            "try { "
+            "$sp.Open(); "
+            "if ($env:AGILI_SER_ACT -eq 'send') { $sp.WriteLine($env:AGILI_SER_DATA); Start-Sleep -Milliseconds 150 }; "
+            "$buf = ''; "
+            "$sw = [System.Diagnostics.Stopwatch]::StartNew(); "
+            "while ($sw.ElapsedMilliseconds -lt [int]$env:AGILI_TIMEOUT) { "
+            "  if ($sp.BytesToRead -gt 0) { $buf += $sp.ReadExisting(); Start-Sleep -Milliseconds 40 } "
+            "  elseif ($buf.Length -gt 0) { break } "
+            "  else { Start-Sleep -Milliseconds 50 } "
+            "}; "
+            "if ($buf.Length -gt 0) { Write-Output $buf } else { Write-Output '(ok, no bytes received)' } "
+            "} finally { if ($sp.IsOpen) { $sp.Close() }; $sp.Dispose() }"
+        )
+        return _run_ps(
+            ps,
+            timeout=max(10, tms // 1000 + 8),
+            extra_env={
+                "AGILI_COM": p,
+                "AGILI_BAUD": str(b),
+                "AGILI_TIMEOUT": str(tms),
+                "AGILI_SER_ACT": action,
+                "AGILI_SER_DATA": data,
+            },
+        )
     except Exception as ex:
         return f"Error: {ex}"
 

@@ -1,4 +1,8 @@
+import copy
+import datetime
 import os
+import re
+import time
 from dotenv import load_dotenv
 import requests
 import json
@@ -31,6 +35,155 @@ payload = {
     "stream": get_setting()["stream"],
     "chat_template_kwargs": {"enable_thinking": get_setting()["thinking"]},
 }
+
+def sync_runtime_settings():
+    global nvidia_key, nvidia_url, TIMEOUT, headers
+    cfg = get_setting()
+    env_key = cfg.get("env_key", "NVIDIA_KEY")
+    nvidia_key = os.getenv(env_key) or nvidia_key
+    nvidia_url = cfg.get("api_url", nvidia_url)
+    TIMEOUT = (cfg.get("timeout_connect", 45), cfg.get("timeout_read", 200))
+    headers = {
+        "Authorization": f"Bearer {nvidia_key}",
+        "Content-Type": "application/json",
+    }
+    payload["model"] = cfg["model"]
+    payload["stream"] = bool(cfg.get("stream", False))
+    payload["chat_template_kwargs"]["enable_thinking"] = bool(cfg.get("thinking", True))
+    if ctx is not None:
+        ctx.max_len = int(cfg["context"]["max_len"])
+
+
+def clear_history():
+    if ctx is not None:
+        ctx.history.clear()
+
+
+CHATS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chats")
+
+
+def _safe_chat_name(name: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]", "_", name.strip()).lstrip("._-")
+    return cleaned[:-5] if cleaned.lower().endswith(".json") else cleaned
+
+
+def list_saved_chats() -> list[dict]:
+    if not os.path.isdir(CHATS_DIR):
+        return []
+    out: list[dict] = []
+    for fn in sorted(os.listdir(CHATS_DIR)):
+        if not fn.endswith(".json"):
+            continue
+        fp = os.path.join(CHATS_DIR, fn)
+        try:
+            with open(fp, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and isinstance(data.get("history"), list):
+                out.append({
+                    "name": fn[:-5],
+                    "count": len(data["history"]),
+                    "model": data.get("model", ""),
+                    "saved_at": data.get("saved_at", ""),
+                })
+            elif isinstance(data, list):
+                out.append({"name": fn[:-5], "count": len(data), "model": "", "saved_at": ""})
+        except Exception:
+            continue
+    out.sort(key=lambda x: x.get("saved_at", ""), reverse=True)
+    return out
+
+
+def save_chat(name: str) -> tuple[bool, str]:
+    safe = _safe_chat_name(name)
+    if not safe:
+        return False, "Invalid chat name."
+    if ctx is None or not ctx.history:
+        return False, "No chat history to save yet."
+    os.makedirs(CHATS_DIR, exist_ok=True)
+    fp = os.path.join(CHATS_DIR, f"{safe}.json")
+    record = {
+        "name": safe,
+        "saved_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        "model": get_setting().get("model", ""),
+        "history": ctx.history,
+    }
+    with open(fp, "w", encoding="utf-8") as f:
+        json.dump(record, f, indent=2, ensure_ascii=False)
+    return True, f"Saved {len(ctx.history)} message(s) to chats/{safe}.json"
+
+
+def load_chat(name: str) -> tuple[bool, str]:
+    safe = _safe_chat_name(name)
+    if not safe:
+        return False, "Invalid chat name."
+    fp = os.path.join(CHATS_DIR, f"{safe}.json")
+    if not os.path.exists(fp):
+        return False, f"Saved chat '{safe}' not found."
+    try:
+        with open(fp, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        hist = data.get("history") if isinstance(data, dict) else data
+        if not isinstance(hist, list) or not all(isinstance(m, dict) and "role" in m for m in hist):
+            return False, f"Invalid chat history format in chats/{safe}.json."
+    except Exception as e:
+        return False, f"Failed to load chats/{safe}.json: {e}"
+    if not INITIALIZED or ctx is None:
+        init()
+    ctx.history = copy.deepcopy(hist)
+    saved_at = data.get("saved_at", "") if isinstance(data, dict) else ""
+    extra = f" (saved {saved_at})" if saved_at else ""
+    return True, f"Loaded {len(ctx.history)} message(s) from chats/{safe}.json{extra}"
+
+
+def _parse_sse_response(res) -> dict:
+    """Assemble OpenAI-compatible SSE stream chunks into a message dict."""
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    tc_map: dict[int, dict] = {}
+    for raw_line in res.iter_lines(decode_unicode=True):
+        if not raw_line:
+            continue
+        line = raw_line.strip()
+        if not line.startswith("data:"):
+            continue
+        data_str = line[5:].strip()
+        if data_str == "[DONE]":
+            break
+        try:
+            chunk = json.loads(data_str)
+        except json.JSONDecodeError:
+            continue
+        choices = chunk.get("choices") or []
+        if not choices:
+            continue
+        delta = choices[0].get("delta") or {}
+        if delta.get("reasoning_content"):
+            reasoning_parts.append(delta["reasoning_content"])
+        elif delta.get("reasoning"):
+            reasoning_parts.append(delta["reasoning"])
+        if delta.get("content"):
+            content_parts.append(delta["content"])
+        for tc in delta.get("tool_calls") or []:
+            idx = int(tc.get("index", 0))
+            entry = tc_map.setdefault(
+                idx,
+                {"id": tc.get("id") or f"call_{idx}", "type": "function", "function": {"name": "", "arguments": ""}},
+            )
+            if tc.get("id"):
+                entry["id"] = tc["id"]
+            fn = tc.get("function") or {}
+            if fn.get("name"):
+                entry["function"]["name"] += fn["name"]
+            if fn.get("arguments"):
+                entry["function"]["arguments"] += fn["arguments"]
+    msg = {
+        "content": "".join(content_parts),
+        "reasoning_content": "".join(reasoning_parts),
+    }
+    if tc_map:
+        msg["tool_calls"] = [tc_map[i] for i in sorted(tc_map)]
+    return msg
+
 
 class context_window:
     def __init__(self, system_message, max_len):
@@ -100,17 +253,31 @@ class context_window:
             "material that was explored and explicitly abandoned.\n\n"
             "Target roughly 10-15% of the original. If in doubt, preserve."
         )
-        recent =[m for m in self.history[-get_setting()["context"]["compact_recent_keep"]:] if "tool_calls" not in m and m["role"]!="tool"]
-        self.add("user",content=prompt)
-        payload["messages"] = self.build()
-        res = requests.post(url= nvidia_url,headers=headers,json=payload,timeout=TIMEOUT)
-        if res.status_code != 200:                                                                                                             
-            print(f"API error {res.status_code}: {res.text[:200]}")
-            self.history.pop()
+        keep_n = max(0, int(get_setting()["context"].get("compact_recent_keep", 2)))
+        recent = [
+            m for m in (self.history[-keep_n:] if keep_n > 0 else [])
+            if "tool_calls" not in m and m["role"] != "tool"
+        ]
+        compact_payload = {k: v for k, v in payload.items() if k != "tools"}
+        compact_payload["stream"] = False
+        compact_payload["messages"] = [*self.build(), {"role": "user", "content": prompt}]
+        try:
+            res = requests.post(url=nvidia_url, headers=headers, json=compact_payload, timeout=TIMEOUT)
+            if res.status_code != 200:
+                was_playing = interface.stop_animation()
+                print(f"API error {res.status_code}: {res.text[:200]}")
+                if was_playing:
+                    interface.play_animation()
+                return False
+            bot_content = (res.json()["choices"][0]["message"].get("content") or "").strip()
+            if not bot_content:
+                return False
+        except Exception as e:
+            was_playing = interface.stop_animation()
+            print(f"Compaction error: {e}")
+            if was_playing:
+                interface.play_animation()
             return False
-        res = res.json()
-        bot_content = res["choices"][0]["message"]["content"]
-        self.add("assistant",bot_content)
         self.history.clear()
         self.add("user", f"<COMPACTED_CONTEXT>\n{bot_content}\n</COMPACTED_CONTEXT>")
         self.add("assistant", "Understood.")
@@ -122,10 +289,11 @@ ctx = None
 def init():
     global ctx, INITIALIZED
     INITIALIZED = True
-    sys_msg = f"Be concise and precise.Long-lived facts should be saved with scratchpad before they're needed.\n\n{skill_index()}"
+    sys_msg = f"Be concise and precise. Long-lived facts should be saved with scratchpad before they're needed.\n\n{skill_index()}"
     ctx = context_window(system_message=sys_msg, max_len=get_setting()["context"]["max_len"])
 
 def chat(content="hi", tier=None, max_steps=None):
+    sync_runtime_settings()
     tier = get_setting()["chat"]["tier"] if tier is None else tier
     max_steps = get_setting()["chat"]["max_steps"] if max_steps is None else max_steps
     n_roll = 0
@@ -133,22 +301,40 @@ def chat(content="hi", tier=None, max_steps=None):
         if not INITIALIZED:
             init()
         if ctx.context_len() > ctx.max_len:
-            f = ctx.compact()
-            while f==False:
-                f = ctx.compact()
+            for attempt in range(3):
+                if ctx.compact():
+                    break
+                if attempt < 2:
+                    time.sleep(2 ** attempt)
+            else:
+                was_playing = interface.stop_animation()
+                print(f"{interface.YELLOW}WARNING: compaction failed 3x, proceeding with full context{interface.RESET}")
+                if was_playing:
+                    interface.play_animation()
 
         ctx.add("user", content=content)
         n_roll+=1
         try:
             for _ in range(0,max_steps):
+                sync_runtime_settings()
                 payload["messages"] = ctx.build()
-                payload["tools"] = get_schemas()
-                res = requests.post(url=nvidia_url, headers=headers, json=payload, timeout=TIMEOUT)
-                if res.status_code != 200:                                      
-                    ctx.rollback(n=n_roll)
-                    return {"reasoning": "", "content": f"{res.status_code}: {res.text[:200]}"}
-                
-                msg = res.json()["choices"][0]["message"]
+                payload["tools"] = get_schemas() + SKILL_SCHEMAS
+                use_stream = bool(payload.get("stream", False))
+                with requests.post(
+                    url=nvidia_url,
+                    headers=headers,
+                    json=payload,
+                    timeout=TIMEOUT,
+                    stream=use_stream,
+                ) as res:
+                    if res.status_code != 200:
+                        ctx.rollback(n=n_roll)
+                        return {"reasoning": "", "content": f"{res.status_code}: {res.text[:200]}"}
+                    ctype = res.headers.get("Content-Type", "").lower()
+                    if use_stream or "text/event-stream" in ctype:
+                        msg = _parse_sse_response(res)
+                    else:
+                        msg = res.json()["choices"][0]["message"]
                 tool_calls = msg.get("tool_calls")
                 if not tool_calls:
                     bot_reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
@@ -164,9 +350,12 @@ def chat(content="hi", tier=None, max_steps=None):
                 for call in tool_calls:
                     fn_name = call["function"]["name"]
                     fn_args = call["function"].get("arguments") or "{}"
+                    was_playing = interface.stop_animation()
                     sys.stdout.write(f"{interface.DIM}[tool] {fn_name}({fn_args}){interface.RESET}\n")
                     sys.stdout.flush()
                     result = dispatch(fn_name, fn_args, ALL_REGISTRY)
+                    if was_playing:
+                        interface.play_animation()
                     ctx.history.append({
                         "role": "tool",
                         "tool_call_id": call["id"],

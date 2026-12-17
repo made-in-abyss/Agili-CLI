@@ -2,12 +2,12 @@
   "model": "qwen/qwen4-35b-a3b",
   "api_url": "https://integrate.api.nvidia.com/v1/chat/completions",
   "env_key": "NVIDIA_KEY",
-  "animation": true,
-  "stream": false,
+  "stream": true,
   "thinking": true,
+  "animation": true,
   "allow_all": true,
-  "show_thinking": true,
   "auto_continue": false,
+  "show_thinking": true,
   "timeout_connect": 45,
   "timeout_read": 200,
   "chat": {
@@ -25,8 +25,19 @@
     "path": ".agili_notes.json"
   },
   "commands": [
-    "/quit",
+    "/help",
     "/model",
-    "/thinking"
+    "/models",
+    "/set",
+    "/config",
+    "/thinking",
+    "/show_thinking",
+    "/animation",
+    "/allow_all",
+    "/clear",
+    "/save_chat",
+    "/load_chat",
+    "/reset_settings",
+    "/quit"
   ]
 }

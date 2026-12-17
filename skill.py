@@ -1,7 +1,8 @@
 import os
 import re
+from tool import _confirm
 ##vibecoded here
-SKILL_DIR = "skills"
+SKILL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "skills")
 DEFAULT_SKILLS = {
     "code_review": (
         "description: Audit code for bugs, edge cases, and maintainability.\n"
@@ -82,8 +83,7 @@ def save_skill(name: str, description: str, instructions: str) -> str:
     key = _safe_name(name)
     if not key:
         return "Error: invalid skill name."
-    ans = input(f"\n[CONFIRM] Save skill '{key}' to {SKILL_DIR}/{key}.md? (y/N): ").strip().lower()
-    if ans not in ("y", "yes"):
+    if not _confirm(f"Save skill '{key}' to skills/{key}.md?"):
         return "Cancelled by user."
     path = os.path.join(SKILL_DIR, f"{key}.md")
     with open(path, "w", encoding="utf-8") as f:

@@ -4,3 +4,4 @@ __pycache__/
 *.pyc
 .agili_notes.json
 .vscode/
+chats/

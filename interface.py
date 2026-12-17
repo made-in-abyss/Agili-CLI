@@ -1,9 +1,8 @@
 import os,threading
+import shutil
 import sys
 import time
 from settings import get_setting
-from rich.console import Console
-from rich.markdown import Markdown
 import random
 if os.name == "nt":
     os.system("")
@@ -28,8 +27,8 @@ playing = False
 frame = ["*","**","***","****"]
 messages = ["'Cho doi la hanh phuc' - A quote.", "I am thinking hard.", "Doing stuff."]
 debounce = 0
-playing = False
 _t = None
+_stop_event = threading.Event()
 cur_mess = messages[1]
 def _loop():
     global debounce,cur_mess
@@ -38,29 +37,248 @@ def _loop():
     cur_mess = ""
     sys.stdout.write(HIDE_CURSOR)
     sys.stdout.flush()
-    while playing:
-        if debounce <= 0:
-            cur_mess = random.choice(messages)
-            debounce = random.randint(10, 20)
-        sys.stdout.write(f"\r{CYAN}{frame[idx]}{RESET}\n\r{DIM}{cur_mess}{RESET}")
+    try:
+        while playing and not _stop_event.is_set():
+            if debounce <= 0:
+                cur_mess = random.choice(messages)
+                debounce = random.randint(10, 20)
+            sys.stdout.write(f"\r{CYAN}{frame[idx]}{RESET}\n\r{DIM}{cur_mess}{RESET}")
+            sys.stdout.flush()
+            idx = (idx + 1) % len(frame)
+            debounce -= 1
+            interrupted = _stop_event.wait(0.2)
+            sys.stdout.write(f"\r{CLEAR_LINE}\033[1A\r{CLEAR_LINE}")
+            sys.stdout.flush()
+            if interrupted:
+                break
+    finally:
+        sys.stdout.write(SHOW_CURSOR)
         sys.stdout.flush()
-        idx = (idx + 1) % len(frame)
-        debounce -= 1
-        time.sleep(0.2)
-        sys.stdout.write(f"\r{CLEAR_LINE}\033[1A\r{CLEAR_LINE}")
-    sys.stdout.write(SHOW_CURSOR)
-    sys.stdout.flush()
 
 def play_animation():
     global playing, _t
     if not get_setting().get("animation", True) or playing:
         return
+    _stop_event.clear()
     playing = True
     _t = threading.Thread(target=_loop, daemon=True)
     _t.start()
 
-def stop_animation():
-    global playing
+def stop_animation() -> bool:
+    global playing, _t
+    was_playing = playing
     playing = False
-    if _t:
+    _stop_event.set()
+    if _t and _t is not threading.current_thread():
         _t.join()
+    _t = None
+    return was_playing
+
+
+_INPUT_HISTORY: list[str] = []
+
+
+def _truncate_vis(text: str, max_len: int) -> str:
+    if max_len <= 0:
+        return ""
+    if len(text) <= max_len:
+        return text
+    return text[: max(1, max_len - 1)] + "…" if max_len > 1 else text[:1]
+
+
+def read_prompt_with_dropdown(prompt_text: str, prompt_visible_len: int, completion_fn) -> str:
+    """Read user input with a live slash-command dropdown on Windows TTY, falling back to input()."""
+    if os.name != "nt" or not sys.stdin.isatty() or not sys.stdout.isatty():
+        sys.stdout.write(prompt_text)
+        sys.stdout.flush()
+        return str(input())
+
+    import msvcrt
+
+    buf = ""
+    cursor = 0
+    selected = 0
+    scroll = 0
+    dismissed = False
+    rendered_rows = 0
+    hist_idx = len(_INPUT_HISTORY)
+    draft = ""
+    max_visible = 8
+
+    def clear_dropdown():
+        nonlocal rendered_rows
+        if rendered_rows > 0:
+            for _ in range(rendered_rows):
+                sys.stdout.write(f"\n\r{CLEAR_LINE}")
+            sys.stdout.write(f"\033[{rendered_rows}A")
+            rendered_rows = 0
+
+    def get_items():
+        if dismissed or not buf.startswith("/"):
+            return []
+        return completion_fn(buf) or []
+
+    def render():
+        nonlocal selected, scroll, rendered_rows
+        cols = max(40, shutil.get_terminal_size((100, 24)).columns)
+        clear_dropdown()
+        sys.stdout.write(f"\r{CLEAR_LINE}{prompt_text}{buf}")
+
+        items = get_items()
+        if items:
+            if selected >= len(items):
+                selected = len(items) - 1
+            if selected < 0:
+                selected = 0
+            if selected < scroll:
+                scroll = selected
+            elif selected >= scroll + max_visible:
+                scroll = selected - max_visible + 1
+            visible = items[scroll : scroll + max_visible]
+
+            label_w = min(36, max(16, max(len(it["label"]) for it in visible) + 1))
+            desc_max = max(10, cols - label_w - 8)
+            rows: list[str] = []
+            for idx_in_slice, it in enumerate(visible):
+                real_idx = scroll + idx_in_slice
+                lbl = _truncate_vis(it["label"], label_w).ljust(label_w)
+                dsc = _truncate_vis(it.get("desc", ""), desc_max)
+                if real_idx == selected:
+                    rows.append(f"  {BG_BLUE}{BOLD}> {lbl}{RESET} {SKY_BLUE}{dsc}{RESET}")
+                else:
+                    rows.append(f"    {CYAN}{lbl}{RESET} {DIM}{dsc}{RESET}")
+            hint = _truncate_vis(
+                f"  [Up/Down] select  [Tab] complete  [Enter] run  [Esc] close  ({selected + 1}/{len(items)})",
+                cols - 2,
+            )
+            rows.append(f"{DIM}{hint}{RESET}")
+            for row in rows:
+                sys.stdout.write(f"\n\r{CLEAR_LINE}{row}")
+            sys.stdout.write(f"\033[{len(rows)}A")
+            rendered_rows = len(rows)
+
+        col = max(1, prompt_visible_len + cursor + 1)
+        sys.stdout.write(f"\r\033[{col}G")
+        sys.stdout.flush()
+
+    render()
+    while True:
+        ch = msvcrt.getwch()
+
+        # Extended keys (arrows, Home, End, Delete)
+        if ch in ("\x00", "\xe0"):
+            code = msvcrt.getwch()
+            items = get_items()
+            if code == "H":  # Up
+                if items:
+                    selected = (selected - 1) % len(items)
+                elif _INPUT_HISTORY and hist_idx > 0:
+                    if hist_idx == len(_INPUT_HISTORY):
+                        draft = buf
+                    hist_idx -= 1
+                    buf = _INPUT_HISTORY[hist_idx]
+                    cursor = len(buf)
+                    dismissed = True
+                render()
+            elif code == "P":  # Down
+                if items:
+                    selected = (selected + 1) % len(items)
+                elif hist_idx < len(_INPUT_HISTORY):
+                    hist_idx += 1
+                    buf = draft if hist_idx == len(_INPUT_HISTORY) else _INPUT_HISTORY[hist_idx]
+                    cursor = len(buf)
+                    dismissed = True
+                render()
+            elif code == "K":  # Left
+                if cursor > 0:
+                    cursor -= 1
+                render()
+            elif code == "M":  # Right
+                if cursor < len(buf):
+                    cursor += 1
+                render()
+            elif code == "G":  # Home
+                cursor = 0
+                render()
+            elif code == "O":  # End
+                cursor = len(buf)
+                render()
+            elif code == "S":  # Delete
+                if cursor < len(buf):
+                    buf = buf[:cursor] + buf[cursor + 1 :]
+                render()
+            continue
+
+        if ch == "\x03":  # Ctrl+C
+            clear_dropdown()
+            sys.stdout.write(f"\r{CLEAR_LINE}{prompt_text}{buf}\n")
+            sys.stdout.flush()
+            raise KeyboardInterrupt
+
+        if ch in ("\x04", "\x1a"):  # Ctrl+D / Ctrl+Z
+            clear_dropdown()
+            sys.stdout.write(f"\r{CLEAR_LINE}{prompt_text}{buf}\n")
+            sys.stdout.flush()
+            raise EOFError
+
+        if ch == "\x1b":  # Esc
+            if not dismissed and buf.startswith("/"):
+                dismissed = True
+                render()
+            continue
+
+        if ch == "\t":  # Tab autocomplete
+            if not buf.startswith("/"):
+                continue
+            dismissed = False
+            items = get_items()
+            if items:
+                item = items[selected]
+                comp = item.get("tab_insert", item["insert"])
+                buf = comp
+                cursor = len(buf)
+                selected = 0
+                scroll = 0
+            render()
+            continue
+
+        if ch in ("\r", "\n"):  # Enter
+            items = get_items()
+            if items:
+                item = items[selected]
+                if buf.strip() != item["insert"].strip():
+                    if item.get("needs_arg"):
+                        buf = item["insert"]
+                        cursor = len(buf)
+                        selected = 0
+                        scroll = 0
+                        render()
+                        continue
+                    buf = item["insert"]
+                    cursor = len(buf)
+            clear_dropdown()
+            sys.stdout.write(f"\r{CLEAR_LINE}{prompt_text}{buf}\n")
+            sys.stdout.flush()
+            if buf.strip() and (not _INPUT_HISTORY or _INPUT_HISTORY[-1] != buf):
+                _INPUT_HISTORY.append(buf)
+            return buf
+
+        if ch in ("\x08", "\x7f"):  # Backspace
+            if cursor > 0:
+                buf = buf[: cursor - 1] + buf[cursor:]
+                cursor -= 1
+                selected = 0
+                scroll = 0
+                if buf == "/" or not buf:
+                    dismissed = False
+            render()
+            continue
+
+        if ch.isprintable():
+            buf = buf[:cursor] + ch + buf[cursor:]
+            cursor += 1
+            selected = 0
+            scroll = 0
+            if buf == "/":
+                dismissed = False
+            render()
