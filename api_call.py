@@ -4,18 +4,18 @@ import requests
 import json
 import interface
 import sys
-from tool import TOOL_SCHEMAS, TOOL_REGISTRY, dispatch
+from tool import TOOL_SCHEMAS, TOOL_REGISTRY,get_schemas, dispatch
 from skill import SKILL_SCHEMAS, SKILL_REGISTRY, skill_index
 ALL_SCHEMAS = TOOL_SCHEMAS + SKILL_SCHEMAS
 ALL_REGISTRY = {**TOOL_REGISTRY, **SKILL_REGISTRY}
-from settings import SETTING
+from settings import get_setting
 load_dotenv(override=True)
 INITIALIZED = False
-if not SETTING.get("env_key") or not os.getenv(SETTING["env_key"]):
-    raise SystemExit(f"ERROR: {SETTING['env_key']} not set (check your .env file).")
-nvidia_key = os.getenv(SETTING["env_key"])
-nvidia_url = SETTING["api_url"]
-TIMEOUT = (SETTING["timeout_connect"], SETTING["timeout_read"])
+if not get_setting().get("env_key") or not os.getenv(get_setting()["env_key"]):
+    raise SystemExit(f"ERROR: {get_setting()['env_key']} not set (check your .env file).")
+nvidia_key = os.getenv(get_setting()["env_key"])
+nvidia_url = get_setting()["api_url"]
+TIMEOUT = (get_setting()["timeout_connect"], get_setting()["timeout_read"])
 
 headers = {
     "Authorization": f"Bearer {nvidia_key}",
@@ -23,13 +23,13 @@ headers = {
 }
 
 payload = {
-    "model": SETTING["model"],
+    "model": get_setting()["model"],
     "messages": [
         {"role": "system", "content": ""},
         {"role": "user", "content": ""}
     ],
-    "stream": SETTING["stream"],
-    "chat_template_kwargs": {"enable_thinking": SETTING["thinking"]},
+    "stream": get_setting()["stream"],
+    "chat_template_kwargs": {"enable_thinking": get_setting()["thinking"]},
 }
 
 class context_window:
@@ -47,6 +47,9 @@ class context_window:
             if "content" in msg: c += len(msg.get("content") or "")
             if "tool_calls" in msg: c += len(json.dumps(msg["tool_calls"]))
         return c
+    def rollback(self,n):
+        for i in range(n):
+            self.history.pop()
     def compact(self):
         prompt = (
             "You are compressing a conversation into a state record for continued "
@@ -97,7 +100,7 @@ class context_window:
             "material that was explored and explicitly abandoned.\n\n"
             "Target roughly 10-15% of the original. If in doubt, preserve."
         )
-        recent =[m for m in self.history[-SETTING["context"]["compact_recent_keep"]:] if "tool_calls" not in m and m["role"]!="tool"]
+        recent =[m for m in self.history[-get_setting()["context"]["compact_recent_keep"]:] if "tool_calls" not in m and m["role"]!="tool"]
         self.add("user",content=prompt)
         payload["messages"] = self.build()
         res = requests.post(url= nvidia_url,headers=headers,json=payload,timeout=TIMEOUT)
@@ -112,6 +115,7 @@ class context_window:
         self.add("user", f"<COMPACTED_CONTEXT>\n{bot_content}\n</COMPACTED_CONTEXT>")
         self.add("assistant", "Understood.")
         self.history.extend(recent)
+        return True
 
     
 ctx = None
@@ -119,29 +123,31 @@ def init():
     global ctx, INITIALIZED
     INITIALIZED = True
     sys_msg = f"Be concise and precise.Long-lived facts should be saved with scratchpad before they're needed.\n\n{skill_index()}"
-    ctx = context_window(system_message=sys_msg, max_len=SETTING["context"]["max_len"])
+    ctx = context_window(system_message=sys_msg, max_len=get_setting()["context"]["max_len"])
 
 def chat(content="hi", tier=None, max_steps=None):
-    tier = SETTING["chat"]["tier"] if tier is None else tier
-    max_steps = SETTING["chat"]["max_steps"] if max_steps is None else max_steps
+    tier = get_setting()["chat"]["tier"] if tier is None else tier
+    max_steps = get_setting()["chat"]["max_steps"] if max_steps is None else max_steps
+    n_roll = 0
     try:
         if not INITIALIZED:
             init()
         if ctx.context_len() > ctx.max_len:
             f = ctx.compact()
             while f==False:
-                ctx.compact()
+                f = ctx.compact()
 
         ctx.add("user", content=content)
+        n_roll+=1
         try:
             for _ in range(0,max_steps):
                 payload["messages"] = ctx.build()
-                payload["tools"] = ALL_SCHEMAS
+                payload["tools"] = get_schemas()
                 res = requests.post(url=nvidia_url, headers=headers, json=payload, timeout=TIMEOUT)
-                if res.status_code != 200:                                                                                                             
-                    print(f"API error {res.status_code}: {res.text[:200]}")
-                    ctx.history.pop()
-                    return
+                if res.status_code != 200:                                      
+                    ctx.rollback(n=n_roll)
+                    return {"reasoning": "", "content": f"{res.status_code}: {res.text[:200]}"}
+                
                 msg = res.json()["choices"][0]["message"]
                 tool_calls = msg.get("tool_calls")
                 if not tool_calls:
@@ -154,20 +160,26 @@ def chat(content="hi", tier=None, max_steps=None):
                     "content": msg.get("content") or "",
                     "tool_calls": tool_calls,
                 })
+                n_roll+=1
                 for call in tool_calls:
                     fn_name = call["function"]["name"]
                     fn_args = call["function"].get("arguments") or "{}"
                     sys.stdout.write(f"{interface.DIM}[tool] {fn_name}({fn_args}){interface.RESET}\n")
+                    sys.stdout.flush()
                     result = dispatch(fn_name, fn_args, ALL_REGISTRY)
                     ctx.history.append({
                         "role": "tool",
                         "tool_call_id": call["id"],
                         "content": result,
                     })
-                sys.stdout.flush()
+                    n_roll+=1
         except KeyboardInterrupt:
+            ctx.rollback(n=n_roll)
             return{"reasoning": "", "content": "user ended interaction"}
+        
         ctx.add("assistant", "max tool steps reached")
         return {"reasoning": "", "content": "max tool steps reached"}
+    
     except Exception as e:
+        ctx.rollback(n=n_roll)
         return {"reasoning": "", "content": f"\033[33mERROR\033[0m {e}"}

@@ -2,21 +2,24 @@
   "model": "qwen/qwen4-35b-a3b",
   "api_url": "https://integrate.api.nvidia.com/v1/chat/completions",
   "env_key": "NVIDIA_KEY",
+  "animation": true,
   "stream": false,
   "thinking": true,
-  "allow_all": false,
-  "timeout_connect": 30,
-  "timeout_read": 100,
+  "allow_all": true,
+  "show_thinking": true,
+  "auto_continue": false,
+  "timeout_connect": 45,
+  "timeout_read": 200,
   "chat": {
     "tier": 1,
-    "max_steps": 12
+    "max_steps": 30
   },
   "context": {
-    "max_len": 50000,
+    "max_len": 80000,
     "compact_recent_keep": 2
   },
   "output": {
-    "max_out": 10000
+    "max_out": 6000
   },
   "scratchpad": {
     "path": ".agili_notes.json"

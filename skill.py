@@ -1,9 +1,7 @@
 import os
 import re
-
+##vibecoded here
 SKILL_DIR = "skills"
-
-# Seeded automatically if ./skills/ is empty
 DEFAULT_SKILLS = {
     "code_review": (
         "description: Audit code for bugs, edge cases, and maintainability.\n"
@@ -64,8 +62,6 @@ def skill_index() -> str:
             lines.append(f"- {name}: {desc}")
     return "\n".join(lines)
 
-
-# --- Skill tools exposed to the model ---
 
 def list_skills() -> str:
     return skill_index()

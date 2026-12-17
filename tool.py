@@ -1,148 +1,661 @@
 import ast
 import datetime
+import difflib
+import html
+import inspect
 import json
 import math
 import operator
 import os
 import platform
 import re
-import interface
+import shutil
 import subprocess
+import tempfile
+import time
+import typing
+
 import requests
-from settings import SETTING
-##vibecoded here, some actually
-MAX_OUT = SETTING["output"]["max_out"]
-PERM = SETTING["allow_all"]
-SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", "dist", "build", ".env", ".gitignore"}
-SCRATCHPAD_PATH = SETTING["scratchpad"]["path"]
+from settings import get_setting
+
+SKIP_DIRS = frozenset({
+    ".git", "__pycache__", "node_modules", ".venv", "venv",
+    "dist", "build", ".mypy_cache", ".pytest_cache",
+})
+SKIP_FILES = frozenset({".env", ".gitignore", "id_rsa", "id_ed25519"})
+SKIP_EXTS = frozenset({
+    ".pyc", ".pyo", ".pyd", ".exe", ".dll", ".so", ".o", ".class",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp",
+    ".pdf", ".zip", ".tar", ".gz", ".7z", ".rar", ".whl",
+    ".db", ".sqlite", ".sqlite3", ".bin", ".mp3", ".mp4", ".wav",
+    ".pem", ".key",
+})
+MAX_SEARCH_BYTES = 512_000
+MAX_FETCH_BYTES = 1_000_000
+
+_TYPE_MAP = {
+    str: "string",
+    int: "integer",
+    float: "number",
+    bool: "boolean",
+    list: "array",
+    dict: "object",
+}
+
+TOOL_REGISTRY: dict[str, typing.Callable] = {}
+_TOOL_META: dict[str, tuple[str, dict]] = {}  # name -> (pack, schema)
+_ACTIVE_PACKS: set[str] = {"core"}
 
 
-def _clip(text: str, limit: int = MAX_OUT) -> str:
-    if len(text) <= limit:
+def _max_out() -> int:
+    return int(get_setting().get("output", {}).get("max_out", 6000))
+
+
+def _allow_all() -> bool:
+    return bool(get_setting().get("allow_all", False))
+
+
+def _scratchpad_path() -> str:
+    return get_setting().get("scratchpad", {}).get("path", "scratchpad.json")
+
+
+def _clip(text: str, limit: int | None = None, tail_ratio: float = 0.0) -> str:
+    cap = _max_out() if limit is None else limit
+    if len(text) <= cap:
         return text
-    return text[:limit] + f"\n... [truncated {len(text) - limit} chars]"
+    if cap <= 80:
+        return text[:cap]
+    marker = f"\n... [truncated {len(text) - cap} chars] ...\n"
+    usable = max(0, cap - len(marker))
+    if tail_ratio <= 0:
+        return text[:usable] + f"\n... [truncated {len(text) - usable} chars]"
+    tail_len = int(usable * min(tail_ratio, 0.9))
+    head_len = usable - tail_len
+    return text[:head_len] + marker + (text[-tail_len:] if tail_len else "")
 
 
-def _confirm(action: str) -> bool:
-    if PERM == True: return True
-    ans = input(f"\n[CONFIRM] {action} (y/N) [you can allow everything in setting]: ").strip().lower()
+def _confirm(action: str, preview: str = "") -> bool:
+    if _allow_all():
+        return True
+    block = f"\n{preview}" if preview else ""
+    ans = input(f"\n[CONFIRM] {action}{block}\nAllow? (y/N): ").strip().lower()
     return ans in ("y", "yes")
 
 
-def list_dir(path: str = ".", max_items: int = 100) -> str:
+def _atomic_write(path: str, content: str, newline: str = "\n") -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", dir=parent)
     try:
-        entries = sorted(os.listdir(path))
-        lines = []
-        for name in entries[:max_items]:
-            full = os.path.join(path, name)
-            tag = "/" if os.path.isdir(full) else ""
-            lines.append(f"{name}{tag}")
-        if len(entries) > max_items:
-            lines.append(f"... (+{len(entries) - max_items} more)")
-        return "\n".join(lines) or "(empty directory)"
-    except Exception as e:
-        return f"Error: {e}"
+        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as f:
+            f.write(content)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
+def _syntax_note(path: str, source: str) -> str:
+    if not path.lower().endswith(".py"):
+        return ""
+    try:
+        ast.parse(source, filename=path)
+        return ""
+    except SyntaxError as e:
+        return f"\n[SYNTAX ERROR line {e.lineno}: {e.msg}]"
+
+
+def _detect_eol(text: str) -> str:
+    return "\r\n" if text.count("\r\n") > text.count("\n") / 2 else "\n"
+
+
+def _find_unique(data: str, old_text: str) -> tuple[str | None, str]:
+    if not old_text:
+        return None, "old_text cannot be empty."
+    count = data.count(old_text)
+    if count == 1:
+        return old_text, ""
+    if count > 1:
+        return None, f"old_text matched {count} times; add surrounding context."
+    # Tolerate LF payloads against Windows CRLF files
+    if "\r\n" in data and "\r\n" not in old_text:
+        alt = old_text.replace("\n", "\r\n")
+        c2 = data.count(alt)
+        if c2 == 1:
+            return alt, ""
+        if c2 > 1:
+            return None, f"old_text matched {c2} times (CRLF); add context."
+    needle = old_text.strip().splitlines()[0].strip() if old_text.strip() else ""
+    if needle:
+        for i, line in enumerate(data.splitlines(), 1):
+            if needle in line:
+                return None, f"old_text not found (closest line {i}: {line.strip()[:80]})."
+    return None, "old_text not found."
+
+
+def _prop_schema(ann, doc: str = "", override: dict | None = None) -> dict:
+    if override is not None:
+        return dict(override)
+    origin = typing.get_origin(ann)
+    args = typing.get_args(ann)
+    prop: dict = {}
+    if origin is typing.Literal:
+        prop["type"] = "string" if all(isinstance(a, str) for a in args) else "integer"
+        prop["enum"] = list(args)
+    elif origin is typing.Union or isinstance(ann, type(int | str)):
+        non_none = [a for a in args if a is not type(None)]
+        return _prop_schema(non_none[0] if non_none else str, doc)
+    elif origin is list:
+        prop["type"] = "array"
+        if args:
+            prop["items"] = _prop_schema(args[0])
+    elif origin is dict:
+        prop["type"] = "object"
+    else:
+        prop["type"] = _TYPE_MAP.get(ann, "string")
+    if doc:
+        prop["description"] = doc
+    return prop
+
+
+def tool(
+    desc: str,
+    pack: str = "core",
+    params: dict[str, str] | None = None,
+    overrides: dict[str, dict] | None = None,
+    name: str | None = None,
+):
+    def decorator(fn: typing.Callable):
+        tname = name or fn.__name__
+        sig = inspect.signature(fn)
+        hints = typing.get_type_hints(fn)
+        props: dict[str, dict] = {}
+        required: list[str] = []
+        pdocs = params or {}
+        pov = overrides or {}
+        for pname, param in sig.parameters.items():
+            ann = hints.get(pname, str)
+            props[pname] = _prop_schema(ann, pdocs.get(pname, ""), pov.get(pname))
+            if param.default is inspect.Parameter.empty:
+                required.append(pname)
+        parameters: dict = {"type": "object", "properties": props}
+        if required:
+            parameters["required"] = required
+        TOOL_REGISTRY[tname] = fn
+        _TOOL_META[tname] = (
+            pack,
+            {
+                "type": "function",
+                "function": {"name": tname, "description": desc, "parameters": parameters},
+            },
+        )
+        return fn
+    return decorator
+
+
+def get_schemas(packs: typing.Iterable[str] | None = None) -> list[dict]:
+    selected = _ACTIVE_PACKS if packs is None else set(packs)
+    return [schema for pack, schema in _TOOL_META.values() if pack in selected]
+
+
+def list_packs() -> dict[str, list[str]]:
+    grouped: dict[str, list[str]] = {}
+    for name, (pack, _) in _TOOL_META.items():
+        grouped.setdefault(pack, []).append(name)
+    return grouped
+
+
+def reset_packs() -> None:
+    _ACTIVE_PACKS.clear()
+    _ACTIVE_PACKS.add("core")
+
+
+# ───────────────────────── CORE PACK ─────────────────────────
+
+
+@tool("Read numbered lines.")
 def read_file(path: str, start_line: int = 1, end_line: int = 200) -> str:
     try:
+        s = max(1, int(start_line))
+        e = max(s, int(end_line))
+        out: list[str] = []
+        last_line = 0
+        has_more = False
         with open(path, "r", encoding="utf-8", errors="replace") as f:
-            lines = f.readlines()
-        s = max(1, start_line) - 1
-        e = min(len(lines), end_line)
-        numbered = [f"{i + 1}: {line}" for i, line in enumerate(lines[s:e], start=s)]
-        header = f"[{path} | lines {s + 1}-{e} of {len(lines)}]\n"
-        return _clip(header + "".join(numbered))
-    except Exception as e:
-        return f"Error: {e}"
+            for lineno, line in enumerate(f, 1):
+                last_line = lineno
+                if lineno < s:
+                    continue
+                if lineno > e:
+                    has_more = True
+                    break
+                out.append(f"{lineno}: {line}")
+        if not out:
+            return f"[{path} | empty or start_line {s} past EOF ({last_line} lines)]"
+        end_seen = s + len(out) - 1
+        total_tag = f"{end_seen}+" if has_more else str(end_seen)
+        return _clip(f"[{path} | lines {s}-{end_seen} of {total_tag}]\n" + "".join(out))
+    except Exception as ex:
+        return f"Error: {ex}"
 
 
+@tool("Write file atomically.")
 def write_file(path: str, content: str) -> str:
     if not _confirm(f"Write {len(content)} chars to '{path}'?"):
         return "Cancelled by user."
     try:
-        parent = os.path.dirname(path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(content)
-        return f"Wrote {len(content)} chars to {path}."
-    except Exception as e:
-        return f"Error: {e}"
+        newline = "\n"
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8", errors="replace", newline="") as f:
+                newline = _detect_eol(f.read(4096))
+        data = content.replace("\r\n", "\n").replace("\n", newline)
+        _atomic_write(path, data, newline="")
+        return f"Wrote {len(content)} chars to {path}.{_syntax_note(path, content)}"
+    except Exception as ex:
+        return f"Error: {ex}"
 
 
-def edit_file(path: str, old_text: str, new_text: str) -> str:
+@tool(
+    "Replace exact text or batch edits.",
+    overrides={
+        "edits": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "old_text": {"type": "string"},
+                    "new_text": {"type": "string"},
+                },
+                "required": ["old_text", "new_text"],
+            },
+        }
+    },
+)
+def edit_file(
+    path: str,
+    old_text: str = "",
+    new_text: str = "",
+    edits: list[dict] | None = None,
+) -> str:
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = f.read()
-        count = data.count(old_text)
-        if count == 0:
-            return "Error: old_text not found."
-        if count > 1:
-            return f"Error: old_text matched {count} times; provide more surrounding context."
-        if not _confirm(f"Apply edit to '{path}' ({len(old_text)} -> {len(new_text)} chars)?"):
+        with open(path, "r", encoding="utf-8", newline="") as f:
+            original = f.read()
+        patches = edits if edits is not None else [{"old_text": old_text, "new_text": new_text}]
+        if not patches:
+            return "Error: no edits provided."
+        updated = original
+        eol = _detect_eol(original)
+        touched: list[int] = []
+        for idx, patch in enumerate(patches, 1):
+            ot = patch.get("old_text", "")
+            nt = patch.get("new_text", "")
+            matched, err = _find_unique(updated, ot)
+            if matched is None:
+                return f"Error (edit {idx}): {err}"
+            if "\r\n" in matched and "\r\n" not in nt:
+                nt = nt.replace("\n", "\r\n")
+            elif eol == "\n" and "\r\n" in nt:
+                nt = nt.replace("\r\n", "\n")
+            pos = updated.find(matched)
+            touched.append(updated.count("\n", 0, pos) + 1)
+            updated = updated.replace(matched, nt, 1)
+        if updated == original:
+            return "No changes made."
+        diff_lines = list(difflib.unified_diff(
+            original.splitlines(), updated.splitlines(),
+            fromfile=path, tofile=path, n=1, lineterm="",
+        ))
+        preview = "\n".join(diff_lines[:18]) + ("\n... (diff truncated)" if len(diff_lines) > 18 else "")
+        if not _confirm(f"Edit '{path}' ({len(patches)} patch(es))", preview=preview):
             return "Cancelled by user."
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(data.replace(old_text, new_text, 1))
-        return f"Updated {path}."
-    except Exception as e:
-        return f"Error: {e}"
+        _atomic_write(path, updated, newline="")
+        note = _syntax_note(path, updated.replace("\r\n", "\n"))
+        return f"Updated {path} ({len(patches)} patch(es) near line {', '.join(map(str, touched))}).{note}"
+    except Exception as ex:
+        return f"Error: {ex}"
 
 
-def search_text(pattern: str, path: str = ".", max_hits: int = 40) -> str:
+@tool("Regex search across files.")
+def search_text(
+    pattern: str,
+    path: str = ".",
+    max_hits: int = 40,
+    ext: str = "",
+    case_sensitive: bool = False,
+) -> str:
     try:
-        rx = re.compile(pattern, re.IGNORECASE)
-        hits = []
-        for root, dirs, files in os.walk(path):
-            dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
-            for fn in files:
-                full = os.path.join(root, fn)
-                if os.path.getsize(full) > 512_000:
-                    continue
-                try:
-                    with open(full, "r", encoding="utf-8", errors="ignore") as f:
-                        for lineno, line in enumerate(f, 1):
-                            if rx.search(line):
-                                hits.append(f"{full}:{lineno}: {line.strip()[:120]}")
-                                if len(hits) >= max_hits:
-                                    hits.append(f"... [stopped at {max_hits} hits]")
-                                    return _clip("\n".join(hits))
-                except OSError:
-                    continue
-        return "\n".join(hits) or "No matches."
-    except Exception as e:
-        return f"Error: {e}"
+        rx = re.compile(pattern, 0 if case_sensitive else re.IGNORECASE)
+        ext_norm = ("." + ext.lstrip(".")).lower() if ext else ""
+        cap = max(1, min(int(max_hits), 200))
+        hits: list[str] = []
+
+        def scan_file(full: str) -> bool:
+            name = os.path.basename(full)
+            if name == ".env" or name.startswith(".env.") or name in SKIP_FILES:
+                return False
+            _, fext = os.path.splitext(name)
+            fext = fext.lower()
+            if fext in SKIP_EXTS or (ext_norm and fext != ext_norm):
+                return False
+            try:
+                if os.path.getsize(full) > MAX_SEARCH_BYTES:
+                    return False
+                with open(full, "rb") as bf:
+                    if b"\x00" in bf.read(512):
+                        return False
+                with open(full, "r", encoding="utf-8", errors="ignore") as f:
+                    for lineno, line in enumerate(f, 1):
+                        if rx.search(line):
+                            hits.append(f"{full}:{lineno}: {line.strip()[:120]}")
+                            if len(hits) >= cap:
+                                hits.append(f"... [stopped at {cap} hits]")
+                                return True
+            except OSError:
+                return False
+            return False
+
+        if os.path.isfile(path):
+            scan_file(path)
+        else:
+            for root, dirs, files in os.walk(path):
+                dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+                for fn in sorted(files):
+                    if scan_file(os.path.join(root, fn)):
+                        return _clip("\n".join(hits))
+        return _clip("\n".join(hits)) if hits else "No matches."
+    except Exception as ex:
+        return f"Error: {ex}"
+
+
+@tool("FS: list, info, mkdir, move, delete.")
+def fs_ops(
+    action: typing.Literal["list", "info", "mkdir", "move", "delete"],
+    path: str = ".",
+    dest: str = "",
+    max_items: int = 100,
+) -> str:
+    try:
+        if action == "list":
+            items = [(n, os.path.isdir(os.path.join(path, n))) for n in os.listdir(path)]
+            items.sort(key=lambda pair: (not pair[1], pair[0].lower()))
+            lines = [f"{n}/" if is_dir else n for n, is_dir in items[:max_items]]
+            if len(items) > max_items:
+                lines.append(f"... (+{len(items) - max_items} more)")
+            return "\n".join(lines) or "(empty directory)"
+        if action == "info":
+            st = os.stat(path)
+            mtime = datetime.datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds")
+            kind = "dir" if os.path.isdir(path) else "file"
+            return f"path={path} | type={kind} | bytes={st.st_size} | modified={mtime}"
+        if action == "mkdir":
+            os.makedirs(path, exist_ok=True)
+            return f"Created directory {path}."
+        if action == "move":
+            if not dest:
+                return "Error: dest required for move."
+            if not _confirm(f"Move '{path}' -> '{dest}'?"):
+                return "Cancelled by user."
+            os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
+            shutil.move(path, dest)
+            return f"Moved {path} -> {dest}."
+        if action == "delete":
+            if not _confirm(f"Delete '{path}'?"):
+                return "Cancelled by user."
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path)
+            else:
+                os.remove(path)
+            return f"Deleted {path}."
+        return "Error: invalid action."
+    except Exception as ex:
+        return f"Error: {ex}"
+
+
+# Silent legacy aliases (zero schema cost)
+def list_dir(path: str = ".", max_items: int = 100) -> str:
+    return fs_ops("list", path=path, max_items=max_items)
 
 
 def file_info(path: str) -> str:
-    try:
-        st = os.stat(path)
-        mtime = datetime.datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds")
-        kind = "dir" if os.path.isdir(path) else "file"
-        return f"path={path} | type={kind} | bytes={st.st_size} | modified={mtime}"
-    except Exception as e:
-        return f"Error: {e}"
+    return fs_ops("info", path=path)
 
 
-def run_cmd(command: str, timeout: int = 20) -> str:
-    if not _confirm(f"Run shell command: {command}"):
+TOOL_REGISTRY["list_dir"] = list_dir
+TOOL_REGISTRY["file_info"] = file_info
+
+
+@tool("Run shell command (UTF-8).")
+def run_cmd(command: str, timeout: int = 20, cwd: str = "") -> str:
+    if not _confirm(f"Run: {command}"):
         return "Cancelled by user."
+    t = max(1, min(int(timeout), 60))
+    run_cwd = cwd or None
+    if run_cwd and not os.path.isdir(run_cwd):
+        return f"Error: cwd '{run_cwd}' is not a directory."
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    start = time.perf_counter()
     try:
         proc = subprocess.run(
             command,
             shell=True,
+            cwd=run_cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=min(timeout, 60),
+            encoding="utf-8",
+            errors="replace",
+            timeout=t,
         )
-        out = (proc.stdout or "") + (f"\n[stderr]\n{proc.stderr}" if proc.stderr else "")
-        return _clip(f"[exit {proc.returncode}]\n{out.strip()}")
+        elapsed = time.perf_counter() - start
+        parts = []
+        if proc.stdout:
+            parts.append(proc.stdout.rstrip())
+        if proc.stderr:
+            parts.append(f"[stderr]\n{proc.stderr.rstrip()}")
+        body = "\n".join(parts)
+        return _clip(f"[exit {proc.returncode} | {elapsed:.2f}s]\n{body}", tail_ratio=0.45)
     except subprocess.TimeoutExpired:
-        return f"Error: command timed out after {timeout}s."
-    except Exception as e:
-        return f"Error: {e}"
+        return f"Error: command timed out after {t}s."
+    except Exception as ex:
+        return f"Error: {ex}"
 
 
+def _format_sig(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    args = [a.arg for a in node.args.posonlyargs + node.args.args]
+    if node.args.vararg:
+        args.append("*" + node.args.vararg.arg)
+    if node.args.kwonlyargs:
+        if not node.args.vararg:
+            args.append("*")
+        args.extend(a.arg for a in node.args.kwonlyargs)
+    if node.args.kwarg:
+        args.append("**" + node.args.kwarg.arg)
+    prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+    return f"{prefix} {node.name}({', '.join(args)})"
+
+
+@tool("Python AST: outline, check, imports.")
+def py_inspect(
+    action: typing.Literal["outline", "check", "imports"],
+    path: str = ".",
+) -> str:
+    try:
+        if action == "check":
+            targets: list[str] = []
+            if os.path.isfile(path):
+                targets.append(path)
+            else:
+                for root, dirs, files in os.walk(path):
+                    dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+                    for fn in sorted(files):
+                        if fn.endswith(".py"):
+                            targets.append(os.path.join(root, fn))
+            errs: list[str] = []
+            for fp in targets:
+                try:
+                    with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                        ast.parse(f.read(), filename=fp)
+                except SyntaxError as e:
+                    errs.append(f"[{fp}:{e.lineno}] {e.msg}")
+            if not targets:
+                return "No .py files found."
+            return _clip("\n".join(errs)) if errs else f"OK ({len(targets)} file(s) parsed cleanly)."
+
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            src = f.read()
+        tree = ast.parse(src, filename=path)
+
+        if action == "imports":
+            mods: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    mods.update(a.name for a in node.names)
+                elif isinstance(node, ast.ImportFrom):
+                    mods.add(f"{'.' * node.level}{node.module or ''}")
+            return "\n".join(sorted(mods)) or "(no imports)"
+
+        if action == "outline":
+            lines: list[str] = []
+            for node in tree.body:
+                if isinstance(node, ast.ClassDef):
+                    lines.append(f"L{node.lineno}-{node.end_lineno}: class {node.name}")
+                    for item in node.body:
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            lines.append(f"  L{item.lineno}-{item.end_lineno}: {_format_sig(item)}")
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    lines.append(f"L{node.lineno}-{node.end_lineno}: {_format_sig(node)}")
+            return _clip("\n".join(lines)) if lines else "(no classes or functions)"
+
+        return "Error: invalid action."
+    except SyntaxError as e:
+        return f"SyntaxError [{path}:{e.lineno}]: {e.msg}"
+    except Exception as ex:
+        return f"Error: {ex}"
+
+
+@tool("Persistent k/v notes.")
+def scratchpad(
+    action: typing.Literal["get", "set", "delete", "list"],
+    key: str = "",
+    value: str = "",
+) -> str:
+    try:
+        sp_path = _scratchpad_path()
+        data: dict = {}
+        if os.path.exists(sp_path):
+            with open(sp_path, "r", encoding="utf-8") as f:
+                raw = f.read().strip()
+            if raw:
+                try:
+                    loaded = json.loads(raw)
+                    data = loaded if isinstance(loaded, dict) else {}
+                except json.JSONDecodeError:
+                    return f"Error: scratchpad '{sp_path}' has invalid JSON."
+        if action == "list":
+            return "\n".join(f"{k}: {v}" for k, v in data.items()) or "(empty)"
+        if not key:
+            return "Error: key is required."
+        if action == "get":
+            return str(data.get(key, f"Key '{key}' not found."))
+        if action == "set":
+            data[key] = value
+        elif action == "delete":
+            data.pop(key, None)
+        else:
+            return "Error: invalid action."
+        _atomic_write(sp_path, json.dumps(data, indent=2), newline="\n")
+        return f"OK ({action} '{key}')."
+    except Exception as ex:
+        return f"Error: {ex}"
+
+
+@tool("Enable tool pack (git, web, util).")
+def load_pack(pack: typing.Literal["git", "web", "util"]) -> str:
+    available = list_packs()
+    if pack not in available:
+        return f"Error: unknown pack '{pack}'. Available: {', '.join(sorted(available))}"
+    _ACTIVE_PACKS.add(pack)
+    return f"Loaded pack '{pack}': {', '.join(available[pack])}"
+
+
+# ───────────────────── EXTRA PACKS (LAZY) ─────────────────────
+
+
+@tool("Git: status, diff, log, restore.", pack="git")
+def git_ops(
+    action: typing.Literal["status", "diff", "log", "restore"],
+    target: str = "",
+    count: int = 10,
+) -> str:
+    try:
+        if action == "status":
+            cmd = ["git", "status", "-s", "-b"]
+        elif action == "diff":
+            cmd = ["git", "diff"] + (["--", target] if target else [])
+        elif action == "log":
+            n = max(1, min(int(count), 50))
+            cmd = ["git", "log", f"-n{n}", "--oneline"]
+        elif action == "restore":
+            if not target:
+                return "Error: target required for restore."
+            if not _confirm(f"Discard changes in '{target}'?"):
+                return "Cancelled by user."
+            cmd = ["git", "restore", "--", target]
+        else:
+            return "Error: invalid action."
+        proc = subprocess.run(
+            cmd,
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+        out = ((proc.stdout or "") + (f"\n[stderr]\n{proc.stderr}" if proc.stderr else "")).strip()
+        return _clip(f"[git exit {proc.returncode}] {out}" if proc.returncode else (out or "(no output)"))
+    except FileNotFoundError:
+        return "Error: git not found on PATH."
+    except Exception as ex:
+        return f"Error: {ex}"
+
+
+@tool("Fetch URL text/JSON (1MB cap).", pack="web")
+def fetch_url(url: str) -> str:
+    if not url.startswith(("http://", "https://")):
+        return "Error: url must start with http:// or https://."
+    try:
+        with requests.get(url, timeout=10, stream=True, headers={"User-Agent": "AgiliCLI/1.0"}) as res:
+            ctype = res.headers.get("Content-Type", "").lower()
+            chunks: list[bytes] = []
+            total = 0
+            capped = False
+            for chunk in res.iter_content(chunk_size=16_384):
+                chunks.append(chunk)
+                total += len(chunk)
+                if total >= MAX_FETCH_BYTES:
+                    capped = True
+                    break
+            text = b"".join(chunks).decode(res.encoding or "utf-8", errors="replace")
+            if "html" in ctype or (not ctype and "<html" in text[:500].lower()):
+                text = re.sub(r"<!--.*?-->", " ", text, flags=re.S)
+                text = re.sub(r"<(script|style|noscript|svg)[^>]*>.*?</\1>", " ", text, flags=re.S | re.I)
+                text = re.sub(r"<[^>]+>", " ", text)
+                text = html.unescape(text)
+                text = re.sub(r"\s+", " ", text).strip()
+            note = " [capped 1MB]" if capped else ""
+            return _clip(f"[HTTP {res.status_code}{note}] {text}")
+    except Exception as ex:
+        return f"Error: {ex}"
+
+
+@tool("OS, Python, cwd, time.", pack="util")
 def sys_info() -> str:
     return (
         f"os={platform.system()} {platform.release()} | "
@@ -150,18 +663,6 @@ def sys_info() -> str:
         f"cwd={os.getcwd()} | "
         f"time={datetime.datetime.now().isoformat(timespec='seconds')}"
     )
-
-
-def fetch_url(url: str) -> str:
-    try:
-        res = requests.get(url, timeout=10, headers={"User-Agent": "AgiliCLI/1.0"})
-        text = res.text
-        text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", text, flags=re.S | re.I)
-        text = re.sub(r"<[^>]+>", " ", text)
-        text = re.sub(r"\s+", " ", text).strip()
-        return _clip(f"[HTTP {res.status_code}] {text}")
-    except Exception as e:
-        return f"Error: {e}"
 
 
 _OPS = {
@@ -173,12 +674,13 @@ _OPS = {
 _FUNCS = {
     "sqrt": math.sqrt, "log": math.log, "log10": math.log10, "exp": math.exp,
     "sin": math.sin, "cos": math.cos, "tan": math.tan, "abs": abs, "round": round,
+    "min": min, "max": max, "floor": math.floor, "ceil": math.ceil,
 }
 _CONSTS = {"pi": math.pi, "e": math.e}
 
 
 def _eval_node(node):
-    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
         return node.value
     if isinstance(node, ast.Name) and node.id in _CONSTS:
         return _CONSTS[node.id]
@@ -186,127 +688,41 @@ def _eval_node(node):
         return _OPS[type(node.op)](_eval_node(node.operand))
     if isinstance(node, ast.BinOp) and type(node.op) in _OPS:
         left, right = _eval_node(node.left), _eval_node(node.right)
-        if isinstance(node.op, ast.Pow) and abs(right) > 1000:
-            raise ValueError("Exponent too large.")
+        if isinstance(node.op, ast.Pow):
+            if abs(right) > 1000 or (left != 0 and right * math.log10(abs(left)) > 1000):
+                raise ValueError("Power result too large.")
         return _OPS[type(node.op)](left, right)
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _FUNCS:
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _FUNCS and not node.keywords:
         return _FUNCS[node.func.id](*[_eval_node(a) for a in node.args])
     raise ValueError("Unsupported expression.")
 
 
+@tool("Safe math evaluator.", pack="util")
 def calc(expression: str) -> str:
     try:
-        tree = ast.parse(expression, mode="eval")
-        return str(_eval_node(tree.body))
-    except Exception as e:
-        return f"Error: {e}"
+        return str(_eval_node(ast.parse(expression, mode="eval").body))
+    except Exception as ex:
+        return f"Error: {ex}"
 
 
-def scratchpad(action: str, key: str = "", value: str = "") -> str:
-    """Persist short notes across compactions (action: get | set | delete | list)."""
-    try:
-        data = {}
-        if os.path.exists(SCRATCHPAD_PATH):
-            with open(SCRATCHPAD_PATH, "r", encoding="utf-8") as f:
-                data = json.load(f)
+TOOL_SCHEMAS = get_schemas(("core",))
 
-        if action == "list":
-            return "\n".join(f"{k}: {v}" for k, v in data.items()) or "(empty)"
-        if action == "get":
-            return str(data.get(key, f"Key '{key}' not found."))
-        if action == "set":
-            data[key] = value
-        elif action == "delete":
-            data.pop(key, None)
-        else:
-            return "Error: action must be get, set, delete, or list."
-
-        with open(SCRATCHPAD_PATH, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
-        return f"OK ({action} '{key}')."
-    except Exception as e:
-        return f"Error: {e}"
-
-def _schema(name: str, desc: str, props: dict, required: list[str] | None = None) -> dict:
-    return {
-        "type": "function",
-        "function": {
-            "name": name,
-            "description": desc,
-            "parameters": {
-                "type": "object",
-                "properties": props,
-                "required": required or [],
-            },
-        },
-    }
-
-
-TOOL_SCHEMAS = [
-    _schema("list_dir", "List files and folders in a directory.", {
-        "path": {"type": "string", "description": "Directory path (default '.')"},
-        "max_items": {"type": "integer", "description": "Max entries to return"},
-    }),
-    _schema("read_file", "Read numbered lines from a text file.", {
-        "path": {"type": "string"},
-        "start_line": {"type": "integer", "description": "1-based start line (default 1)"},
-        "end_line": {"type": "integer", "description": "1-based end line (default 200)"},
-    }, ["path"]),
-    _schema("write_file", "Create or overwrite a file (requires user confirmation).", {
-        "path": {"type": "string"},
-        "content": {"type": "string"},
-    }, ["path", "content"]),
-    _schema("edit_file", "Replace one exact text block inside a file (requires confirmation).", {
-        "path": {"type": "string"},
-        "old_text": {"type": "string"},
-        "new_text": {"type": "string"},
-    }, ["path", "old_text", "new_text"]),
-    _schema("search_text", "Regex/text search across files in a directory.", {
-        "pattern": {"type": "string"},
-        "path": {"type": "string", "description": "Root folder (default '.')"},
-        "max_hits": {"type": "integer"},
-    }, ["pattern"]),
-    _schema("file_info", "Get size, type, and modified timestamp of a path.", {
-        "path": {"type": "string"},
-    }, ["path"]),
-    _schema("run_cmd", "Run a shell command on the local machine (requires confirmation).", {
-        "command": {"type": "string"},
-        "timeout": {"type": "integer", "description": "Timeout in seconds (max 60)"},
-    }, ["command"]),
-    _schema("sys_info", "Get OS, Python version, current working directory, and local time.", {}),
-    _schema("fetch_url", "Fetch a web page or text endpoint and return stripped plain text.", {
-        "url": {"type": "string"},
-    }, ["url"]),
-    _schema("calc", "Evaluate a math expression safely (supports +,-,*,/,**,sqrt,log,exp,sin,cos,pi,e).", {
-        "expression": {"type": "string"},
-    }, ["expression"]),
-    _schema("scratchpad", "Store or retrieve persistent notes across compactions.", {
-        "action": {"type": "string", "enum": ["get", "set", "delete", "list"]},
-        "key": {"type": "string"},
-        "value": {"type": "string"},
-    }, ["action"]),
-]
-
-TOOL_REGISTRY = {
-    "list_dir": list_dir,
-    "read_file": read_file,
-    "write_file": write_file,
-    "edit_file": edit_file,
-    "search_text": search_text,
-    "file_info": file_info,
-    "run_cmd": run_cmd,
-    "sys_info": sys_info,
-    "fetch_url": fetch_url,
-    "calc": calc,
-    "scratchpad": scratchpad,
-}
 
 def dispatch(name: str, raw_args: str | dict, registry: dict = TOOL_REGISTRY) -> str:
     fn = registry.get(name)
     if not fn:
         return f"Error: unknown tool '{name}'."
     try:
-        args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
-        return str(fn(**args))
-    except Exception as e:
-        return f"Error running '{name}': {e}"
+        if isinstance(raw_args, str):
+            args = json.loads(raw_args) if raw_args.strip() else {}
+        else:
+            args = raw_args or {}
+        if not isinstance(args, dict):
+            return f"Error: arguments for '{name}' must be a JSON object."
+        return _clip(str(fn(**args)))
+    except TypeError as ex:
+        return f"Error calling '{name}': {ex} | Expected: {inspect.signature(fn)}"
+    except json.JSONDecodeError as ex:
+        return f"Error: invalid JSON args for '{name}': {ex}"
+    except Exception as ex:
+        return f"Error running '{name}': {ex}"

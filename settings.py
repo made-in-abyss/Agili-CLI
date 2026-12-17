@@ -7,12 +7,19 @@ DEFAULTS = {
     "env_key": "NVIDIA_KEY",
     "stream": False,
     "thinking": True,
+    "animation":True,
+    "allow_all":False,
+    "auto_coninue": False,
+    "show_thinking": True,
+    "timeout_connect": 45,
+    "timeout_read": 200,
     "chat": {"tier": 1, "max_steps": 12},
     "context": {"max_len": 30000, "compact_recent_keep": 2},
     "output": {"max_out": 10000},
     "scratchpad": {"path": ".agili_notes.json"},
     "commands": ["/quit", "/model", "/thinking"],
 }
+SETTING = DEFAULTS
 
 def _merge(base, override):
     out = dict(base)
@@ -31,6 +38,9 @@ except FileNotFoundError:
 except (json.JSONDecodeError, OSError):
     SETTING = dict(DEFAULTS)
 
+def get_setting():
+    global SETTING
+    return SETTING
 
 def save_setting(**updates):
     global SETTING
