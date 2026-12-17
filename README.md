@@ -11,7 +11,7 @@ Agili-CLI is a homemade harness CLI for AI models, proven to be extremely lightw
 
 ## OR
 
-1. Head to the 'release' section.
-2. Download the attached zip, then extract it anywhere.
-3. Run the `.exe`.
-4. To use Agili-CLI, simply open a terminal of a folder and type `agili-cli`.
+1. Head to the *release* section
+2. Download the attached zip, then extract it anywhere
+3. Run the `.exe`
+4. To use Agili-CLI, simply open a terminal of a folder and type `agili-cli`
