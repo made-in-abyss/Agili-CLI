@@ -4,6 +4,7 @@ import json
 import os
 import queue
 import re
+import shlex
 import shutil
 import subprocess
 import threading
@@ -561,18 +562,41 @@ mcp_manager = MCPManager()
 atexit.register(mcp_manager.close_all)
 
 
+def _normalize_stdio_spec(command: str, cmd_args: list[str] | None) -> dict:
+    cmd = command.strip()
+    args = [str(a) for a in (cmd_args or [])]
+    if not args:
+        m = re.match(r'^(cmd(?:\.exe)?)\s+(/c)\s+(.+)$', cmd, flags=re.IGNORECASE)
+        if m:
+            tail = m.group(3).strip()
+            if len(tail) >= 2 and tail[0] == tail[-1] and tail[0] in ('"', "'"):
+                tail = tail[1:-1]
+            return {"command": m.group(1), "args": ["/c", tail]}
+        if " " in cmd and not os.path.exists(cmd):
+            parts = [p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in ('"', "'") else p for p in shlex.split(cmd, posix=False)]
+            if parts:
+                return {"command": parts[0], "args": parts[1:]}
+    elif cmd.lower() in ("cmd", "cmd.exe") and len(args) >= 2 and args[0].lower() == "/c":
+        if len(args) > 2:
+            args = ["/c", " ".join(args[1:])]
+    return {"command": cmd, "args": args}
+
+
 def mcp_tool(
-    action: typing.Literal["servers", "tools", "schema", "call", "resources", "read_resource", "disconnect"],
+    action: typing.Literal["servers", "add", "remove", "tools", "schema", "call", "resources", "read_resource", "disconnect"],
     server: str = "",
     name: str = "",
     args: dict | None = None,
     uri: str = "",
+    command: str = "",
+    cmd_args: list[str] | None = None,
+    url: str = "",
 ) -> str:
     try:
         if action == "servers":
             infos = mcp_manager.list_servers_info()
             if not infos:
-                return "No MCP servers configured. Add one via /mcp add <name> <cmd_or_url> or mcp.json."
+                return "No MCP servers configured. Use mcp(action='add', server=..., command=... or url=...) or /mcp add."
             lines = []
             for i in infos:
                 tcnt = f" | {i['tools']} tools" if i["tools"] is not None else ""
@@ -585,6 +609,38 @@ def mcp_tool(
         srv = server.strip()
         if not srv:
             return "Error: 'server' is required."
+
+        if action == "add":
+            if url.strip():
+                spec = {"url": url.strip()}
+                preview = spec["url"]
+            elif command.strip():
+                spec = _normalize_stdio_spec(command, cmd_args)
+                preview = " ".join([spec["command"], *spec.get("args", [])]).strip()
+            else:
+                return "Error: 'command' (stdio) or 'url' (http) is required for add."
+            if not _confirm(f"Add & connect MCP server '{srv}': {preview}"):
+                return "Cancelled by user."
+            save_msg = mcp_manager.add_server(srv, spec)
+            if save_msg.startswith("Error:"):
+                return save_msg
+            try:
+                client = mcp_manager.get_client(srv)
+                tools = client.list_tools(refresh=True)
+                lines = [f"{save_msg} Connected ({len(tools)} tool(s)):"]
+                for t in tools:
+                    tname = t.get("name", "?")
+                    sig = _compact_param_sig(t.get("inputSchema"))
+                    desc = " ".join(str(t.get("description") or "").split())[:90]
+                    lines.append(f"- {tname}({sig}): {desc}")
+                return _clip("\n".join(lines))
+            except Exception as e:
+                return f"{save_msg} Connect failed: {e}"
+
+        if action == "remove":
+            if not _confirm(f"Remove MCP server '{srv}' from mcp.json?"):
+                return "Cancelled by user."
+            return mcp_manager.remove_server(srv)
 
         client = mcp_manager.get_client(srv)
 
@@ -655,18 +711,21 @@ MCP_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "mcp",
-            "description": "MCP client: servers, tools, schema, call, resources, read_resource, disconnect.",
+            "description": "MCP client: servers, add, remove, tools, schema, call, resources, read_resource, disconnect.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["servers", "tools", "schema", "call", "resources", "read_resource", "disconnect"],
+                        "enum": ["servers", "add", "remove", "tools", "schema", "call", "resources", "read_resource", "disconnect"],
                     },
                     "server": {"type": "string"},
                     "name": {"type": "string"},
                     "args": {"type": "object"},
                     "uri": {"type": "string"},
+                    "command": {"type": "string"},
+                    "cmd_args": {"type": "array", "items": {"type": "string"}},
+                    "url": {"type": "string"},
                 },
                 "required": ["action"],
             },

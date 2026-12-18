@@ -1,11 +1,21 @@
-import os,threading
-import shutil
-import sys
-import time
+import os,threading,shutil,sys,random
 from settings import get_setting
-import random
 if os.name == "nt":
     os.system("")
+    
+banner = r"""
+  ________________________________________________________________________________________
+[]                                                                                        []
+|    ▄▄                  ██     ▄▄▄▄         ██                  ▄▄▄▄   ▄▄         ▄▄▄▄▄▄  |
+|   ████                 ▀▀     ▀▀██         ▀▀                ██▀▀▀▀█  ██         ▀▀██▀▀  |
+|   ████     ▄███▄██   ████       ██       ████               ██▀       ██           ██    |
+|  ██  ██   ██▀  ▀██     ██       ██         ██               ██        ██           ██    |
+|  ██████   ██    ██     ██       ██         ██      █████    ██▄       ██           ██    |
+| ▄██  ██▄  ▀██▄▄███  ▄▄▄██▄▄▄    ██▄▄▄   ▄▄▄██▄▄▄             ██▄▄▄▄█  ██▄▄▄▄▄▄   ▄▄██▄▄  |
+| ▀▀    ▀▀   ▄▀▀▀ ██  ▀▀▀▀▀▀▀▀     ▀▀▀▀   ▀▀▀▀▀▀▀▀               ▀▀▀▀   ▀▀▀▀▀▀▀▀   ▀▀▀▀▀▀  |
+|            ▀████▀▀          github.com/made-in-abyss/                                    |
+[]________________________________________________________________________________________[]                                                                                          
+"""
 
 CODE = "\033[7m"
 RESET = "\033[0m"
@@ -25,7 +35,8 @@ DEEP_SKY = "\033[38;5;39m"
 
 playing = False
 frame = ["*","**","***","****"]
-messages = ["'Cho doi la hanh phuc' - A quote.", "I am thinking hard.", "Doing stuff."]
+messages = ["'Cho doi la hanh phuc' - A quote.", "I am thinking hard.", "Doing stuff.", "Anything new today?", "Panic! At The Disco - High Hopes.",
+            "Larp it til' u make it.", "We can go up-up-up."]
 debounce = 0
 _t = None
 _stop_event = threading.Event()
@@ -41,7 +52,7 @@ def _loop():
         while playing and not _stop_event.is_set():
             if debounce <= 0:
                 cur_mess = random.choice(messages)
-                debounce = random.randint(10, 20)
+                debounce = random.randint(15, 25)
             sys.stdout.write(f"\r{CYAN}{frame[idx]}{RESET}\n\r{DIM}{cur_mess}{RESET}")
             sys.stdout.flush()
             idx = (idx + 1) % len(frame)

@@ -15,7 +15,7 @@ from rich.table import Table
 
 import interface
 from api_call import chat, clear_history, list_saved_chats, load_chat, refresh_system_prompt, save_chat, sync_runtime_settings
-from mcp_client import _compact_param_sig, mcp_manager
+from mcp_client import _compact_param_sig, _normalize_stdio_spec, mcp_manager
 from models import NVIDIA_MODELS, fetch_live_models, get_model_catalog, resolve_model
 from settings import (
     SETTING_SPECS,
@@ -28,19 +28,6 @@ from settings import (
 )
 
 cs = Console()
-banner = r"""
-  ________________________________________________________________________________________
-[]                                                                                        []
-|    ▄▄                  ██     ▄▄▄▄         ██                  ▄▄▄▄   ▄▄         ▄▄▄▄▄▄  |
-|   ████                 ▀▀     ▀▀██         ▀▀                ██▀▀▀▀█  ██         ▀▀██▀▀  |
-|   ████     ▄███▄██   ████       ██       ████               ██▀       ██           ██    |
-|  ██  ██   ██▀  ▀██     ██       ██         ██               ██        ██           ██    |
-|  ██████   ██    ██     ██       ██         ██      █████    ██▄       ██           ██    |
-| ▄██  ██▄  ▀██▄▄███  ▄▄▄██▄▄▄    ██▄▄▄   ▄▄▄██▄▄▄             ██▄▄▄▄█  ██▄▄▄▄▄▄   ▄▄██▄▄  |
-| ▀▀    ▀▀   ▄▀▀▀ ██  ▀▀▀▀▀▀▀▀     ▀▀▀▀   ▀▀▀▀▀▀▀▀               ▀▀▀▀   ▀▀▀▀▀▀▀▀   ▀▀▀▀▀▀  |
-|            ▀████▀▀          github.com/made-in-abyss/                                    |
-[]________________________________________________________________________________________[]                                                                                          
-"""
 
 COMMANDS = [
     {"cmd": "/help", "desc": "Show all slash commands and usage", "tab_insert": "/help", "needs_arg": False},
@@ -382,12 +369,11 @@ def command_fit(msg: str) -> bool:
                 print(f"{interface.YELLOW}Usage: /mcp add <name> <http_url_or_command> [args...]{interface.RESET}")
                 return True
             sname = tokens[2]
-            target = tokens[3]
-            extra = tokens[4:]
-            if target.startswith(("http://", "https://")):
-                spec = {"url": target}
+            rest_after_name = raw.split(None, 3)[3].strip()
+            if rest_after_name.startswith(("http://", "https://")):
+                spec = {"url": rest_after_name.split()[0]}
             else:
-                spec = {"command": target, "args": extra}
+                spec = _normalize_stdio_spec(rest_after_name, None)
             out = mcp_manager.add_server(sname, spec)
             refresh_system_prompt()
             color = interface.GREEN if not out.startswith("Error:") else interface.YELLOW
@@ -455,15 +441,6 @@ def command_fit(msg: str) -> bool:
         sync_runtime_settings()
         print("All settings reset to defaults.")
         return True
-    if cmd == "/models":
-        arg = parts[1].lower() if len(parts) > 1 else ""
-        if arg == "refresh":
-            _print_models(_get_models(force_refresh=True))
-        elif arg == "all":
-            _print_models(_get_models(force_refresh=True, include_all=True))
-        else:
-            _print_models(_get_models())
-        return True
     if cmd == "/model":
         if len(parts) == 1:
             print(f"Current model: {get_setting()['model']}")
@@ -511,8 +488,8 @@ def command_fit(msg: str) -> bool:
 
 def main() -> None:
     try:
-        sys.stdout.write(f"{interface.SKY_BLUE}{banner}\n\n{interface.RESET}")
-        sys.stdout.write(f"{interface.DIM}Type / for commands & dropdown autocomplete, or /model to switch NVIDIA models.{interface.RESET}\n\n")
+        sys.stdout.write(f"{interface.SKY_BLUE}{interface.banner}\n\n{interface.RESET}")
+        sys.stdout.write(f"{interface.DIM}Type / for commands, or /model to switch models.{interface.RESET}\n\n")
         sys.stdout.flush()
         prompt_str = f"{interface.DEEP_SKY}{interface.BOLD}<user>: {interface.RESET}"
         while True:

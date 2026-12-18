@@ -1,15 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
-import copy
-import datetime
-import os
-import re
-import time
+import copy,datetime,os,re,time,json,interface,requests,sys
 from dotenv import load_dotenv
-import requests
 from requests.adapters import HTTPAdapter
-import json
-import interface
-import sys
 from tool import TOOL_SCHEMAS, TOOL_REGISTRY, get_schemas, dispatch, is_parallel_safe, packs_version
 from skill import SKILL_SCHEMAS, SKILL_REGISTRY, skill_index
 from mcp_client import MCP_SCHEMAS, MCP_REGISTRY, mcp_manager
@@ -409,7 +401,11 @@ def _execute_tool_calls(tool_calls: list[dict]) -> list[tuple[str, str]]:
                 cid, fn_name, fn_args, parsed, _ = prepared[i]
                 res = dispatch(fn_name, fn_args, ALL_REGISTRY)
                 results[i] = (cid, res)
-                if fn_name == "save_skill" or (fn_name == "skill" and (parsed or {}).get("action") == "save"):
+                if (
+                    fn_name == "save_skill"
+                    or (fn_name == "skill" and (parsed or {}).get("action") == "save")
+                    or (fn_name == "mcp" and (parsed or {}).get("action") in ("add", "remove"))
+                ):
                     refresh_needed = True
                 i += 1
                 continue
