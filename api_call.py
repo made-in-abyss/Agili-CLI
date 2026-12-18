@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import datetime
 import os
@@ -5,13 +6,23 @@ import re
 import time
 from dotenv import load_dotenv
 import requests
+from requests.adapters import HTTPAdapter
 import json
 import interface
 import sys
-from tool import TOOL_SCHEMAS, TOOL_REGISTRY,get_schemas, dispatch
+from tool import TOOL_SCHEMAS, TOOL_REGISTRY, get_schemas, dispatch, is_parallel_safe, packs_version
 from skill import SKILL_SCHEMAS, SKILL_REGISTRY, skill_index
-ALL_SCHEMAS = TOOL_SCHEMAS + SKILL_SCHEMAS
-ALL_REGISTRY = {**TOOL_REGISTRY, **SKILL_REGISTRY}
+from mcp_client import MCP_SCHEMAS, MCP_REGISTRY, mcp_manager
+
+ALL_SCHEMAS = TOOL_SCHEMAS + SKILL_SCHEMAS + MCP_SCHEMAS
+ALL_REGISTRY = {**TOOL_REGISTRY, **SKILL_REGISTRY, **MCP_REGISTRY}
+
+HTTP_SESSION = requests.Session()
+_ADAPTER = HTTPAdapter(pool_connections=4, pool_maxsize=8)
+HTTP_SESSION.mount("http://", _ADAPTER)
+HTTP_SESSION.mount("https://", _ADAPTER)
+_CACHED_TOOLS_VER = -1
+_CACHED_TOOLS_PAYLOAD: list[dict] = []
 from settings import get_setting
 _APP_ENV = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
 if os.path.exists(_APP_ENV):
@@ -59,7 +70,7 @@ def sync_runtime_settings():
 
 def clear_history():
     if ctx is not None:
-        ctx.history.clear()
+        ctx.clear()
 
 
 CHATS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chats")
@@ -132,7 +143,7 @@ def load_chat(name: str) -> tuple[bool, str]:
         return False, f"Failed to load chats/{safe}.json: {e}"
     if not INITIALIZED or ctx is None:
         init()
-    ctx.history = copy.deepcopy(hist)
+    ctx.set_history(copy.deepcopy(hist))
     saved_at = data.get("saved_at", "") if isinstance(data, dict) else ""
     extra = f" (saved {saved_at})" if saved_at else ""
     return True, f"Loaded {len(ctx.history)} message(s) from chats/{safe}.json{extra}"
@@ -188,24 +199,57 @@ def _parse_sse_response(res) -> dict:
     return msg
 
 
+def _msg_char_len(msg: dict) -> int:
+    c = len(msg.get("content") or "") if "content" in msg else 0
+    if "tool_calls" in msg:
+        c += len(json.dumps(msg["tool_calls"], separators=(",", ":")))
+    return c
+
+
 class context_window:
     def __init__(self, system_message, max_len):
-        self.system_message = {"role":"system", "content": system_message}
+        self.system_message = {"role": "system", "content": system_message}
         self.history = []
+        self._msg_lens: list[int] = []
+        self._hist_chars = 0
         self.max_len = max_len
+
     def add(self, role, content):
-        self.history.append({"role":role,"content":content})
+        self.append_msg({"role": role, "content": content})
+
+    def append_msg(self, msg: dict):
+        n = _msg_char_len(msg)
+        self.history.append(msg)
+        self._msg_lens.append(n)
+        self._hist_chars += n
+
+    def clear(self):
+        self.history.clear()
+        self._msg_lens.clear()
+        self._hist_chars = 0
+
+    def set_history(self, new_history: list[dict]):
+        self.history = list(new_history)
+        self._msg_lens = [_msg_char_len(m) for m in self.history]
+        self._hist_chars = sum(self._msg_lens)
+
+    def set_system_message(self, text: str):
+        self.system_message = {"role": "system", "content": text}
+
     def build(self):
         return [self.system_message, *self.history]
+
     def context_len(self) -> int:
-        c = len(self.system_message["content"])
-        for msg in self.history:
-            if "content" in msg: c += len(msg.get("content") or "")
-            if "tool_calls" in msg: c += len(json.dumps(msg["tool_calls"]))
-        return c
-    def rollback(self,n):
-        for i in range(n):
+        if len(self._msg_lens) != len(self.history):
+            self._msg_lens = [_msg_char_len(m) for m in self.history]
+            self._hist_chars = sum(self._msg_lens)
+        return len(self.system_message["content"]) + self._hist_chars
+
+    def rollback(self, n):
+        for _ in range(min(n, len(self.history))):
             self.history.pop()
+            if self._msg_lens:
+                self._hist_chars -= self._msg_lens.pop()
     def compact(self):
         prompt = (
             "You are compressing a conversation into a state record for continued "
@@ -265,7 +309,7 @@ class context_window:
         compact_payload["stream"] = False
         compact_payload["messages"] = [*self.build(), {"role": "user", "content": prompt}]
         try:
-            res = requests.post(url=nvidia_url, headers=headers, json=compact_payload, timeout=TIMEOUT)
+            res = HTTP_SESSION.post(url=nvidia_url, headers=headers, json=compact_payload, timeout=TIMEOUT)
             if res.status_code != 200:
                 was_playing = interface.stop_animation()
                 print(f"API error {res.status_code}: {res.text[:200]}")
@@ -282,19 +326,134 @@ class context_window:
             if was_playing:
                 interface.play_animation()
             return False
-        self.history.clear()
+        self.clear()
         self.add("user", f"<COMPACTED_CONTEXT>\n{bot_content}\n</COMPACTED_CONTEXT>")
         self.add("assistant", "Understood.")
-        self.history.extend(recent)
+        for m in recent:
+            self.append_msg(m)
         return True
 
     
 ctx = None
+
+
+def _build_system_prompt() -> str:
+    parts = [
+        "Be concise and precise. Save long-lived facts with scratchpad before needed. Don't be too cautious. No answer is always better than a wrong answer.",
+        skill_index(),
+    ]
+    mcp_idx = mcp_manager.server_index()
+    if mcp_idx:
+        parts.append(mcp_idx)
+    return "\n\n".join(parts)
+
+
+def refresh_system_prompt() -> None:
+    if ctx is not None:
+        ctx.set_system_message(_build_system_prompt())
+
+
 def init():
     global ctx, INITIALIZED
     INITIALIZED = True
-    sys_msg = f"Be concise and precise. Long-lived facts should be saved with scratchpad before they're needed.\n\n{skill_index()}"
-    ctx = context_window(system_message=sys_msg, max_len=get_setting()["context"]["max_len"])
+    ctx = context_window(system_message=_build_system_prompt(), max_len=get_setting()["context"]["max_len"])
+
+
+def _get_active_tools() -> list[dict]:
+    global _CACHED_TOOLS_VER, _CACHED_TOOLS_PAYLOAD
+    ver = packs_version()
+    if ver != _CACHED_TOOLS_VER:
+        _CACHED_TOOLS_PAYLOAD = get_schemas() + SKILL_SCHEMAS + MCP_SCHEMAS
+        _CACHED_TOOLS_VER = ver
+    return _CACHED_TOOLS_PAYLOAD
+
+
+def _parse_args_safe(raw_args) -> dict | None:
+    if isinstance(raw_args, dict):
+        return raw_args
+    if isinstance(raw_args, str):
+        s = raw_args.strip()
+        if not s:
+            return {}
+        try:
+            obj = json.loads(s)
+            return obj if isinstance(obj, dict) else None
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
+def _execute_tool_calls(tool_calls: list[dict]) -> list[tuple[str, str]]:
+    """Run tool calls with parallel read-only batching, in-batch deduplication, and single animation pause."""
+    prepared = []
+    for call in tool_calls:
+        fn_name = call["function"]["name"]
+        fn_args = call["function"].get("arguments") or "{}"
+        parsed = _parse_args_safe(fn_args)
+        safe = parsed is not None and is_parallel_safe(fn_name, parsed)
+        prepared.append((call["id"], fn_name, fn_args, parsed, safe))
+
+    results: list[tuple[str, str]] = [("", "")] * len(prepared)
+    refresh_needed = False
+
+    was_playing = interface.stop_animation()
+    try:
+        for _, fn_name, fn_args, _, _ in prepared:
+            sys.stdout.write(f"{interface.DIM}[tool] {fn_name}({fn_args}){interface.RESET}\n")
+        sys.stdout.flush()
+
+        i = 0
+        n = len(prepared)
+        while i < n:
+            if not prepared[i][4]:
+                cid, fn_name, fn_args, parsed, _ = prepared[i]
+                res = dispatch(fn_name, fn_args, ALL_REGISTRY)
+                results[i] = (cid, res)
+                if fn_name == "save_skill" or (fn_name == "skill" and (parsed or {}).get("action") == "save"):
+                    refresh_needed = True
+                i += 1
+                continue
+
+            j = i
+            while j < n and prepared[j][4]:
+                j += 1
+            run = prepared[i:j]
+
+            if len(run) == 1:
+                cid, fn_name, fn_args, _, _ = run[0]
+                results[i] = (cid, dispatch(fn_name, fn_args, ALL_REGISTRY))
+            else:
+                # Deduplicate identical read-only calls in the same parallel batch
+                unique_keys: dict[tuple[str, str], tuple[str, str]] = {}
+                key_per_slot: list[tuple[str, str]] = []
+                for _, fn_name, fn_args, parsed, _ in run:
+                    canon = json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+                    key = (fn_name, canon)
+                    key_per_slot.append(key)
+                    if key not in unique_keys:
+                        unique_keys[key] = (fn_name, fn_args)
+
+                unique_items = list(unique_keys.items())
+                unique_results: dict[tuple[str, str], str] = {}
+                with ThreadPoolExecutor(max_workers=min(8, len(unique_items))) as ex:
+                    futs = {
+                        key: ex.submit(dispatch, fn_name, fn_args, ALL_REGISTRY)
+                        for key, (fn_name, fn_args) in unique_items
+                    }
+                    for key, fut in futs.items():
+                        unique_results[key] = fut.result()
+
+                for offset, (cid, _, _, _, _) in enumerate(run):
+                    results[i + offset] = (cid, unique_results[key_per_slot[offset]])
+            i = j
+    finally:
+        if was_playing:
+            interface.play_animation()
+
+    if refresh_needed:
+        refresh_system_prompt()
+    return results
+
 
 def chat(content="hi", tier=None, max_steps=None):
     sync_runtime_settings()
@@ -322,9 +481,9 @@ def chat(content="hi", tier=None, max_steps=None):
             for _ in range(0,max_steps):
                 sync_runtime_settings()
                 payload["messages"] = ctx.build()
-                payload["tools"] = get_schemas() + SKILL_SCHEMAS
+                payload["tools"] = _get_active_tools()
                 use_stream = bool(payload.get("stream", False))
-                with requests.post(
+                with HTTP_SESSION.post(
                     url=nvidia_url,
                     headers=headers,
                     json=payload,
@@ -346,27 +505,19 @@ def chat(content="hi", tier=None, max_steps=None):
                     bot_content = msg.get("content") or ""
                     ctx.add("assistant", bot_content)
                     return {"reasoning": bot_reasoning, "content": bot_content}
-                ctx.history.append({
+                ctx.append_msg({
                     "role": "assistant",
                     "content": msg.get("content") or "",
                     "tool_calls": tool_calls,
                 })
-                n_roll+=1
-                for call in tool_calls:
-                    fn_name = call["function"]["name"]
-                    fn_args = call["function"].get("arguments") or "{}"
-                    was_playing = interface.stop_animation()
-                    sys.stdout.write(f"{interface.DIM}[tool] {fn_name}({fn_args}){interface.RESET}\n")
-                    sys.stdout.flush()
-                    result = dispatch(fn_name, fn_args, ALL_REGISTRY)
-                    if was_playing:
-                        interface.play_animation()
-                    ctx.history.append({
+                n_roll += 1
+                for cid, result in _execute_tool_calls(tool_calls):
+                    ctx.append_msg({
                         "role": "tool",
-                        "tool_call_id": call["id"],
+                        "tool_call_id": cid,
                         "content": result,
                     })
-                    n_roll+=1
+                    n_roll += 1
         except KeyboardInterrupt:
             ctx.rollback(n=n_roll)
             return{"reasoning": "", "content": "user ended interaction"}

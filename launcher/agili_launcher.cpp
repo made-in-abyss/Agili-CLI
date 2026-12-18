@@ -262,6 +262,7 @@ static bool sync_repo_tree(const fs::path& src_root, const fs::path& dst_root) {
     static const std::set<std::wstring> preserve_files = {
         L".env",
         L"setting.json",
+        L"mcp.json",
         L".agili_notes.json",
         L".version",
     };

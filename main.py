@@ -14,7 +14,8 @@ from rich.markup import escape
 from rich.table import Table
 
 import interface
-from api_call import chat, clear_history, list_saved_chats, load_chat, save_chat, sync_runtime_settings
+from api_call import chat, clear_history, list_saved_chats, load_chat, refresh_system_prompt, save_chat, sync_runtime_settings
+from mcp_client import _compact_param_sig, mcp_manager
 from models import NVIDIA_MODELS, fetch_live_models, get_model_catalog, resolve_model
 from settings import (
     SETTING_SPECS,
@@ -45,6 +46,7 @@ COMMANDS = [
     {"cmd": "/help", "desc": "Show all slash commands and usage", "tab_insert": "/help", "needs_arg": False},
     {"cmd": "/model", "desc": "Switch model or list free NVIDIA models (/model <id|#>)", "tab_insert": "/model ", "needs_arg": False},
     {"cmd": "/models", "desc": "Show NVIDIA models table (/models [refresh|all])", "tab_insert": "/models ", "needs_arg": False},
+    {"cmd": "/mcp", "desc": "Manage MCP servers (/mcp [list|add|remove|connect|tools|disconnect|reload])", "tab_insert": "/mcp ", "needs_arg": False},
     {"cmd": "/set", "desc": "Configure any setting (/set <key> <value>)", "tab_insert": "/set ", "needs_arg": True},
     {"cmd": "/config", "desc": "Show all current settings and descriptions", "tab_insert": "/config", "needs_arg": False},
     {"cmd": "/thinking", "desc": "Toggle model reasoning/thinking mode", "tab_insert": "/thinking", "needs_arg": False},
@@ -119,6 +121,51 @@ def _print_help() -> None:
     cs.print(table)
 
 
+def _print_mcp_servers() -> None:
+    infos = mcp_manager.list_servers_info()
+    if not infos:
+        print(f"{interface.YELLOW}No MCP servers configured in mcp.json.{interface.RESET}")
+        print(f"{interface.DIM}Add one: /mcp add <name> <http_url_or_cmd> [args...]{interface.RESET}")
+        return
+    table = Table(title="Configured MCP Servers", show_lines=False, header_style="bold cyan")
+    table.add_column("Server", style="bold cyan")
+    table.add_column("Type", width=6)
+    table.add_column("Status", width=10)
+    table.add_column("Tools", justify="right", width=5)
+    table.add_column("Command / URL")
+    for i in infos:
+        st_style = "green" if i["status"] == "connected" else "dim"
+        tcnt = str(i["tools"]) if i["tools"] is not None else "-"
+        table.add_row(
+            escape(i["name"]),
+            escape(i["transport"]),
+            f"[{st_style}]{escape(i['status'])}[/{st_style}]",
+            tcnt,
+            escape(i["target"]),
+        )
+    cs.print(table)
+
+
+def _print_mcp_tools(server: str, refresh: bool = False) -> None:
+    try:
+        client = mcp_manager.get_client(server)
+        tools = client.list_tools(refresh=refresh)
+    except Exception as e:
+        print(f"{interface.YELLOW}MCP error: {e}{interface.RESET}")
+        return
+    table = Table(title=f"MCP Tools: {escape(server)} ({len(tools)})", show_lines=False, header_style="bold cyan")
+    table.add_column("Tool", style="bold cyan")
+    table.add_column("Params", style="green")
+    table.add_column("Description")
+    for t in tools:
+        table.add_row(
+            escape(str(t.get("name", "?"))),
+            escape(_compact_param_sig(t.get("inputSchema"))),
+            escape(" ".join(str(t.get("description") or "").split())[:100]),
+        )
+    cs.print(table)
+
+
 def get_completions(buf: str) -> list[dict]:
     if not buf.startswith("/"):
         return []
@@ -183,6 +230,45 @@ def get_completions(buf: str) -> list[dict]:
             for k, d in opts
             if not q or k.startswith(q)
         ]
+
+    if cmd_l == "/mcp":
+        sub_opts = [
+            ("list", "Show configured MCP servers and status", False),
+            ("add", "Add stdio/HTTP MCP server (/mcp add <name> <cmd_or_url> [args])", True),
+            ("connect", "Connect to an MCP server and list tools", True),
+            ("tools", "List tools exposed by an MCP server", True),
+            ("disconnect", "Disconnect one or all MCP servers", False),
+            ("remove", "Remove an MCP server from mcp.json", True),
+            ("reload", "Reload mcp.json configuration", False),
+        ]
+        if " " not in rest:
+            q = rest.strip().lower()
+            return [
+                {
+                    "insert": f"/mcp {k}" + (" " if needs else ""),
+                    "tab_insert": f"/mcp {k}" + (" " if needs else ""),
+                    "label": k,
+                    "desc": d,
+                    "needs_arg": needs,
+                }
+                for k, d, needs in sub_opts
+                if not q or k.startswith(q)
+            ]
+        sub, srest = rest.split(" ", 1)
+        sub_l = sub.strip().lower()
+        if sub_l in ("connect", "tools", "remove", "disconnect"):
+            sq = srest.strip().lower()
+            return [
+                {
+                    "insert": f"/mcp {sub_l} {i['name']}",
+                    "label": i["name"],
+                    "desc": f"[{i['transport']}, {i['status']}] {i['target']}",
+                    "needs_arg": False,
+                }
+                for i in mcp_manager.list_servers_info()
+                if not sq or sq in i["name"].lower()
+            ]
+        return []
 
     if cmd_l in ("/load_chat", "/save_chat"):
         q = rest.strip().lower()
@@ -275,9 +361,58 @@ def command_fit(msg: str) -> bool:
     cmd = parts[0].lower()
 
     if cmd == "/quit":
+        mcp_manager.close_all()
         sys.exit(0)
     if cmd == "/help":
         _print_help()
+        return True
+    if cmd == "/mcp":
+        tokens = raw.split()
+        sub = tokens[1].lower() if len(tokens) > 1 else "list"
+        if sub == "list":
+            _print_mcp_servers()
+            return True
+        if sub == "reload":
+            mcp_manager.reload()
+            refresh_system_prompt()
+            print(f"{interface.GREEN}Reloaded mcp.json ({len(mcp_manager.configured_servers())} server(s)).{interface.RESET}")
+            return True
+        if sub == "add":
+            if len(tokens) < 4:
+                print(f"{interface.YELLOW}Usage: /mcp add <name> <http_url_or_command> [args...]{interface.RESET}")
+                return True
+            sname = tokens[2]
+            target = tokens[3]
+            extra = tokens[4:]
+            if target.startswith(("http://", "https://")):
+                spec = {"url": target}
+            else:
+                spec = {"command": target, "args": extra}
+            out = mcp_manager.add_server(sname, spec)
+            refresh_system_prompt()
+            color = interface.GREEN if not out.startswith("Error:") else interface.YELLOW
+            print(f"{color}{out}{interface.RESET}")
+            return True
+        if sub == "remove":
+            if len(tokens) < 3:
+                print(f"{interface.YELLOW}Usage: /mcp remove <name>{interface.RESET}")
+                return True
+            out = mcp_manager.remove_server(tokens[2])
+            refresh_system_prompt()
+            color = interface.GREEN if not out.startswith("Error:") else interface.YELLOW
+            print(f"{color}{out}{interface.RESET}")
+            return True
+        if sub in ("connect", "tools"):
+            if len(tokens) < 3:
+                print(f"{interface.YELLOW}Usage: /mcp {sub} <name>{interface.RESET}")
+                return True
+            _print_mcp_tools(tokens[2], refresh=(sub == "connect"))
+            return True
+        if sub == "disconnect":
+            sname = tokens[2] if len(tokens) > 2 else ""
+            print(mcp_manager.disconnect(sname))
+            return True
+        print(f"{interface.YELLOW}Unknown /mcp subcommand '{sub}'. Try: list, add, remove, connect, tools, disconnect, reload.{interface.RESET}")
         return True
     if cmd == "/config":
         _print_settings()
@@ -400,6 +535,7 @@ def main() -> None:
             sys.stdout.flush()
     except (EOFError, KeyboardInterrupt):
         interface.stop_animation()
+        mcp_manager.close_all()
         print("\nbye")
 
 

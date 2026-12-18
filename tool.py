@@ -46,6 +46,49 @@ _TYPE_MAP = {
 TOOL_REGISTRY: dict[str, typing.Callable] = {}
 _TOOL_META: dict[str, tuple[str, dict]] = {}  # name -> (pack, schema)
 _ACTIVE_PACKS: set[str] = {"core"}
+_PACKS_VERSION: int = 0
+_SCHEMA_CACHE: tuple[int, list[dict]] | None = None
+_AST_CACHE: dict[tuple[str, str], tuple[int, int, str]] = {}  # (action, abspath) -> (mtime_ns, size, output)
+
+
+def packs_version() -> int:
+    return _PACKS_VERSION
+
+
+_PARALLEL_SAFE_ALWAYS = frozenset({
+    "read_file",
+    "search_text",
+    "py_inspect",
+    "calc",
+    "sys_info",
+    "fetch_url",
+    "hw_info",
+    "list_dir",
+    "file_info",
+    "list_skills",
+    "load_skill",
+})
+
+_PARALLEL_SAFE_BY_ACTION: dict[str, frozenset[str]] = {
+    "fs_ops": frozenset({"list", "info"}),
+    "git_ops": frozenset({"status", "diff", "log"}),
+    "scratchpad": frozenset({"get", "list"}),
+    "wifi_ops": frozenset({"status", "scan", "profiles"}),
+    "serial_ops": frozenset({"list"}),
+    "skill": frozenset({"list", "load"}),
+    "mcp": frozenset({"servers", "tools", "schema", "resources", "read_resource"}),
+}
+
+
+def is_parallel_safe(name: str, args: dict | None = None) -> bool:
+    """Return True if a tool invocation is read-only and never prompts for confirmation."""
+    if name in _PARALLEL_SAFE_ALWAYS:
+        return True
+    allowed = _PARALLEL_SAFE_BY_ACTION.get(name)
+    if allowed is not None:
+        action = (args or {}).get("action", "")
+        return action in allowed
+    return False
 
 
 def _max_out() -> int:
@@ -203,7 +246,14 @@ def tool(
 
 
 def get_schemas(packs: typing.Iterable[str] | None = None) -> list[dict]:
-    selected = _ACTIVE_PACKS if packs is None else set(packs)
+    global _SCHEMA_CACHE
+    if packs is None:
+        if _SCHEMA_CACHE is not None and _SCHEMA_CACHE[0] == _PACKS_VERSION:
+            return _SCHEMA_CACHE[1]
+        out = [schema for pack, schema in _TOOL_META.values() if pack in _ACTIVE_PACKS]
+        _SCHEMA_CACHE = (_PACKS_VERSION, out)
+        return out
+    selected = set(packs)
     return [schema for pack, schema in _TOOL_META.values() if pack in selected]
 
 
@@ -215,8 +265,11 @@ def list_packs() -> dict[str, list[str]]:
 
 
 def reset_packs() -> None:
+    global _PACKS_VERSION, _SCHEMA_CACHE
     _ACTIVE_PACKS.clear()
     _ACTIVE_PACKS.add("core")
+    _PACKS_VERSION += 1
+    _SCHEMA_CACHE = None
 
 
 # ───────────────────────── CORE PACK ─────────────────────────
@@ -350,15 +403,18 @@ def search_text(
                 if os.path.getsize(full) > MAX_SEARCH_BYTES:
                     return False
                 with open(full, "rb") as bf:
-                    if b"\x00" in bf.read(512):
-                        return False
-                with open(full, "r", encoding="utf-8", errors="ignore") as f:
-                    for lineno, line in enumerate(f, 1):
-                        if rx.search(line):
-                            hits.append(f"{full}:{lineno}: {line.strip()[:120]}")
-                            if len(hits) >= cap:
-                                hits.append(f"... [stopped at {cap} hits]")
-                                return True
+                    raw = bf.read()
+                if b"\x00" in raw[:512]:
+                    return False
+                text = raw.decode("utf-8", errors="ignore")
+                if not rx.search(text):
+                    return False
+                for lineno, line in enumerate(text.splitlines(), 1):
+                    if rx.search(line):
+                        hits.append(f"{full}:{lineno}: {line.strip()[:120]}")
+                        if len(hits) >= cap:
+                            hits.append(f"... [stopped at {cap} hits]")
+                            return True
             except OSError:
                 return False
             return False
@@ -513,7 +569,14 @@ def py_inspect(
                 return "No .py files found."
             return _clip("\n".join(errs)) if errs else f"OK ({len(targets)} file(s) parsed cleanly)."
 
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
+        abs_p = os.path.abspath(path)
+        st = os.stat(abs_p)
+        ckey = (action, abs_p)
+        cached = _AST_CACHE.get(ckey)
+        if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2]
+
+        with open(abs_p, "r", encoding="utf-8", errors="replace") as f:
             src = f.read()
         tree = ast.parse(src, filename=path)
 
@@ -524,7 +587,9 @@ def py_inspect(
                     mods.update(a.name for a in node.names)
                 elif isinstance(node, ast.ImportFrom):
                     mods.add(f"{'.' * node.level}{node.module or ''}")
-            return "\n".join(sorted(mods)) or "(no imports)"
+            out = "\n".join(sorted(mods)) or "(no imports)"
+            _AST_CACHE[ckey] = (st.st_mtime_ns, st.st_size, out)
+            return out
 
         if action == "outline":
             lines: list[str] = []
@@ -536,7 +601,9 @@ def py_inspect(
                             lines.append(f"  L{item.lineno}-{item.end_lineno}: {_format_sig(item)}")
                 elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     lines.append(f"L{node.lineno}-{node.end_lineno}: {_format_sig(node)}")
-            return _clip("\n".join(lines)) if lines else "(no classes or functions)"
+            out = _clip("\n".join(lines)) if lines else "(no classes or functions)"
+            _AST_CACHE[ckey] = (st.st_mtime_ns, st.st_size, out)
+            return out
 
         return "Error: invalid action."
     except SyntaxError as e:
@@ -583,10 +650,14 @@ def scratchpad(
 
 @tool("Enable tool pack (git, web, util, hw).")
 def load_pack(pack: typing.Literal["git", "web", "util", "hw"]) -> str:
+    global _PACKS_VERSION, _SCHEMA_CACHE
     available = list_packs()
     if pack not in available:
         return f"Error: unknown pack '{pack}'. Available: {', '.join(sorted(available))}"
-    _ACTIVE_PACKS.add(pack)
+    if pack not in _ACTIVE_PACKS:
+        _ACTIVE_PACKS.add(pack)
+        _PACKS_VERSION += 1
+        _SCHEMA_CACHE = None
     return f"Loaded pack '{pack}': {', '.join(available[pack])}"
 
 
@@ -752,6 +823,96 @@ def _run_ps(script: str, timeout: int = 15, extra_env: dict[str, str] | None = N
     )
 
 
+def _win_fast_summary() -> str | None:
+    if platform.system() != "Windows":
+        return None
+    try:
+        import ctypes
+        import winreg
+
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        class SYSTEM_POWER_STATUS(ctypes.Structure):
+            _fields_ = [
+                ("ACLineStatus", ctypes.c_byte),
+                ("BatteryFlag", ctypes.c_byte),
+                ("BatteryLifePercent", ctypes.c_byte),
+                ("SystemStatusFlag", ctypes.c_byte),
+                ("BatteryLifeTime", ctypes.c_ulong),
+                ("BatteryFullLifeTime", ctypes.c_ulong),
+            ]
+
+        k32 = ctypes.windll.kernel32
+        mem = MEMORYSTATUSEX(dwLength=ctypes.sizeof(MEMORYSTATUSEX))
+        k32.GlobalMemoryStatusEx(ctypes.byref(mem))
+        tot_gb = round(mem.ullTotalPhys / (1024 ** 3), 1)
+        free_gb = round(mem.ullAvailPhys / (1024 ** 3), 1)
+
+        cpu_name = platform.processor() or "Unknown CPU"
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
+                cpu_name = str(winreg.QueryValueEx(k, "ProcessorNameString")[0]).strip()
+        except OSError:
+            pass
+
+        os_name = f"Windows {platform.release()} ({platform.version()})"
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion") as k:
+                prod = str(winreg.QueryValueEx(k, "ProductName")[0])
+                build = int(winreg.QueryValueEx(k, "CurrentBuildNumber")[0])
+                if build >= 22000 and "Windows 10" in prod:
+                    prod = prod.replace("Windows 10", "Windows 11")
+                os_name = f"{prod} (build {build})"
+        except (OSError, ValueError):
+            pass
+
+        gpus: list[str] = []
+        try:
+            base = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base) as root:
+                for i in range(16):
+                    try:
+                        sub = winreg.EnumKey(root, i)
+                    except OSError:
+                        break
+                    if not sub.isdigit():
+                        continue
+                    try:
+                        with winreg.OpenKey(root, sub) as gk:
+                            desc = str(winreg.QueryValueEx(gk, "DriverDesc")[0]).strip()
+                            if desc and desc not in gpus:
+                                gpus.append(desc)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+        lines = [
+            f"OS: {os_name}",
+            f"CPU: {cpu_name} ({os.cpu_count() or '?'} logical)",
+            f"RAM: {free_gb} GB free / {tot_gb} GB total ({mem.dwMemoryLoad}% used)",
+            f"GPU: {'; '.join(gpus) if gpus else '(unknown)'}",
+        ]
+        pwr = SYSTEM_POWER_STATUS()
+        if k32.GetSystemPowerStatus(ctypes.byref(pwr)) and pwr.BatteryFlag != 128 and pwr.BatteryLifePercent <= 100:
+            ac = "AC" if pwr.ACLineStatus == 1 else "Battery"
+            lines.append(f"Battery: {pwr.BatteryLifePercent}% ({ac})")
+        return "\n".join(lines)
+    except Exception:
+        return None
+
+
 @tool("Hardware/USB/COM/driver inspection.", pack="hw")
 def hw_info(
     category: typing.Literal["summary", "usb", "serial", "battery", "gpu", "disk", "drivers", "network"] = "summary",
@@ -760,6 +921,9 @@ def hw_info(
     try:
         extra_env = {"AGILI_FILTER": filter.strip()} if filter.strip() else None
         if category == "summary":
+            fast = _win_fast_summary()
+            if fast:
+                return fast
             ps = (
                 "$cpu = Get-CimInstance Win32_Processor | Select-Object -First 1 Name, NumberOfCores, NumberOfLogicalProcessors; "
                 "$cs = Get-CimInstance Win32_ComputerSystem | Select-Object TotalPhysicalMemory; "

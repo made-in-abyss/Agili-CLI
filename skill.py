@@ -1,7 +1,9 @@
 import os
 import re
+import typing
+
 from tool import _confirm
-##vibecoded here
+
 SKILL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "skills")
 DEFAULT_SKILLS = {
     "code_review": (
@@ -21,21 +23,39 @@ DEFAULT_SKILLS = {
     ),
 }
 
+_SKILL_FILE_CACHE: dict[str, tuple[int, int, str, str]] = {}  # path -> (mtime_ns, size, desc, body)
+_INDEX_CACHE: tuple[tuple, str] | None = None
+_DIR_ENSURED = False
+
 
 def _safe_name(name: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_-]", "", name.strip().lower())
 
 
+def invalidate_skill_cache() -> None:
+    global _INDEX_CACHE
+    _INDEX_CACHE = None
+
+
 def ensure_skill_dir() -> None:
+    global _DIR_ENSURED
+    if _DIR_ENSURED and os.path.isdir(SKILL_DIR):
+        return
     os.makedirs(SKILL_DIR, exist_ok=True)
-    if not any(f.endswith(".md") for f in os.listdir(SKILL_DIR)):
+    if not any(f.endswith(".md") and f.lower() != "readme.md" for f in os.listdir(SKILL_DIR)):
         for name, text in DEFAULT_SKILLS.items():
             with open(os.path.join(SKILL_DIR, f"{name}.md"), "w", encoding="utf-8") as f:
                 f.write(text)
+    _DIR_ENSURED = True
 
 
 def _parse_skill(filepath: str) -> tuple[str, str]:
-    """Heuristic parser: reads 'description:' line above '---', falls back to line 1."""
+    """Cached skill parser: reads 'description:' line above '---', falls back to line 1."""
+    st = os.stat(filepath)
+    cached = _SKILL_FILE_CACHE.get(filepath)
+    if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2], cached[3]
+
     with open(filepath, "r", encoding="utf-8", errors="replace") as f:
         raw = f.read().strip()
 
@@ -49,19 +69,36 @@ def _parse_skill(filepath: str) -> tuple[str, str]:
                 break
     if not desc:
         desc = raw.splitlines()[0][:80] if raw else "No description"
-    return desc, body.strip()
+    body = body.strip()
+    _SKILL_FILE_CACHE[filepath] = (st.st_mtime_ns, st.st_size, desc, body)
+    return desc, body
 
 
 def skill_index() -> str:
-    """Compact menu to append to your system prompt (cheap in tokens)."""
+    """Ultra-compact cached skill menu for the system prompt."""
+    global _INDEX_CACHE
     ensure_skill_dir()
-    lines = ["Available skills (call `load_skill` before following one):"]
-    for fn in sorted(os.listdir(SKILL_DIR)):
-        if fn.endswith(".md") and fn.lower() != "readme.md":
-            name = fn[:-3]
-            desc, _ = _parse_skill(os.path.join(SKILL_DIR, fn))
-            lines.append(f"- {name}: {desc}")
-    return "\n".join(lines)
+    entries: list[tuple[str, str, int, int]] = []
+    with os.scandir(SKILL_DIR) as it:
+        for de in it:
+            fn = de.name
+            if fn.endswith(".md") and fn.lower() != "readme.md" and de.is_file():
+                st = de.stat()
+                entries.append((fn, de.path, st.st_mtime_ns, st.st_size))
+    entries.sort(key=lambda e: e[0])
+    sig = tuple((e[0], e[2], e[3]) for e in entries)
+    if _INDEX_CACHE is not None and _INDEX_CACHE[0] == sig:
+        return _INDEX_CACHE[1]
+
+    lines = ["Skills (call `skill` load before following):"]
+    for fn, path, _, _ in entries:
+        name = fn[:-3]
+        desc, _ = _parse_skill(path)
+        short = desc if len(desc) <= 84 else desc[:81].rstrip() + "..."
+        lines.append(f"- {name}: {short}")
+    out = "\n".join(lines)
+    _INDEX_CACHE = (sig, out)
+    return out
 
 
 def list_skills() -> str:
@@ -73,7 +110,7 @@ def load_skill(name: str) -> str:
     key = _safe_name(name)
     path = os.path.join(SKILL_DIR, f"{key}.md")
     if not os.path.exists(path):
-        return f"Error: skill '{key}' not found. Call list_skills to see options."
+        return f"Error: skill '{key}' not found. Call skill(action='list') to see options."
     desc, body = _parse_skill(path)
     return f"<SKILL name=\"{key}\">\nDescription: {desc}\n\n{body}\n</SKILL>"
 
@@ -88,49 +125,54 @@ def save_skill(name: str, description: str, instructions: str) -> str:
     path = os.path.join(SKILL_DIR, f"{key}.md")
     with open(path, "w", encoding="utf-8") as f:
         f.write(f"description: {description.strip()}\n---\n{instructions.strip()}\n")
+    _SKILL_FILE_CACHE.pop(path, None)
+    invalidate_skill_cache()
     return f"Saved skill '{key}'."
 
 
+def skill_tool(
+    action: typing.Literal["list", "load", "save"],
+    name: str = "",
+    description: str = "",
+    instructions: str = "",
+) -> str:
+    if action == "list":
+        return list_skills()
+    if action == "load":
+        if not name.strip():
+            return "Error: name is required for load."
+        return load_skill(name)
+    if action == "save":
+        if not name.strip() or not instructions.strip():
+            return "Error: name and instructions are required for save."
+        return save_skill(name, description or name, instructions)
+    return "Error: invalid action."
+
+
+# Single grouped schema (~3x smaller than 3 separate schemas); legacy names remain in SKILL_REGISTRY.
 SKILL_SCHEMAS = [
     {
         "type": "function",
         "function": {
-            "name": "list_skills",
-            "description": "List all available local skill playbooks.",
-            "parameters": {"type": "object", "properties": {}, "required": []},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "load_skill",
-            "description": "Load the full instructions for a named skill playbook.",
-            "parameters": {
-                "type": "object",
-                "properties": {"name": {"type": "string"}},
-                "required": ["name"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "save_skill",
-            "description": "Create or update a reusable skill playbook (requires confirmation).",
+            "name": "skill",
+            "description": "Local skill playbooks: list, load, or save.",
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "action": {"type": "string", "enum": ["list", "load", "save"]},
                     "name": {"type": "string"},
                     "description": {"type": "string"},
                     "instructions": {"type": "string"},
                 },
-                "required": ["name", "description", "instructions"],
+                "required": ["action"],
             },
         },
     },
 ]
 
 SKILL_REGISTRY = {
+    "skill": skill_tool,
+    # Zero-schema-cost legacy aliases
     "list_skills": list_skills,
     "load_skill": load_skill,
     "save_skill": save_skill,

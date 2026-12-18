@@ -23,6 +23,7 @@ DEFAULTS = {
         "/help",
         "/model",
         "/models",
+        "/mcp",
         "/set",
         "/config",
         "/thinking",
