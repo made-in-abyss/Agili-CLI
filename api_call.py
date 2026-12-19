@@ -225,6 +225,7 @@ class IncompleteStreamError(RuntimeError):
 
 _STATUS_LOCK = threading.Lock()
 _DEFAULT_HEARTBEAT_SECONDS = 45.0
+TOOL_CHAIN_DELAY_SECONDS = 1.25
 
 
 def _heartbeat_seconds() -> float:
@@ -1085,6 +1086,7 @@ def _chat_impl(content="hi", tier=None, max_steps=None):
     accum_content: list[str] = []
     last_tool_sig: str | None = None
     repeat_tool_batches = 0
+    tool_chain_delay_pending = False
 
     try:
         if not INITIALIZED or ctx is None:
@@ -1095,6 +1097,12 @@ def _chat_impl(content="hi", tier=None, max_steps=None):
         ctx.add("user", content=content)
 
         while steps_used < max_steps:
+            # Pace only model turns that follow tool execution. The initial user
+            # request and non-tool continuations are not delayed.
+            if tool_chain_delay_pending:
+                time.sleep(TOOL_CHAIN_DELAY_SECONDS)
+                tool_chain_delay_pending = False
+
             steps_used += 1
             sync_runtime_settings()
             request_payload = dict(payload)
@@ -1172,6 +1180,9 @@ def _chat_impl(content="hi", tier=None, max_steps=None):
                 })
 
             _execute_tool_calls(tool_calls, on_result=record_tool_result)
+            # Apply the delay once before the next model inference, not between
+            # individual local tool calls (which do not consume model RPM).
+            tool_chain_delay_pending = True
 
             pending_imgs = pop_pending_images()
             if pending_imgs:
