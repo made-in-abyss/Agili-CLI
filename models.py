@@ -3,81 +3,105 @@ import requests
 # Curated free NVIDIA NIM chat models with verified descriptions and tool-calling status.
 NVIDIA_MODELS: dict[str, dict] = {
     "qwen/qwen4-35b-a3b": {
-        "desc": "Default. Fast 35B MoE (3B active), 1M ctx, strong coding/tools + thinking.",
+        "desc": "Default. Fast 35B MoE (3B active), 1M ctx, VLM, strong coding/tools + thinking.",
         "tools": True,
+        "vision": True,
         "tier": "balanced",
     },
     "nvidia/nemotron-3.5-lightning-30b-a3b": {
         "desc": "Ultra-fast 30B MoE hybrid Mamba-Transformer; low-latency coding & tool use.",
         "tools": True,
+        "vision": False,
         "tier": "fast",
     },
     "nvidia/nemotron-3.5-super-vl-120b-a12b": {
-        "desc": "High-capacity 120B (12B active) multimodal reasoning & coding, 1M ctx.",
+        "desc": "High-capacity 120B (12B active) multimodal VLM reasoning & coding, 1M ctx.",
         "tools": True,
+        "vision": True,
         "tier": "smart",
     },
     "nvidia/nemotron-3-ultra-550b-a55b": {
         "desc": "Flagship 550B MoE (55B active); best for deep reasoning & hard architecture, 1M ctx.",
         "tools": True,
+        "vision": False,
         "tier": "flagship",
     },
     "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": {
-        "desc": "Compact 30B (3B active) omni-reasoning model for lightweight agentic tasks.",
+        "desc": "Compact 30B (3B active) omni-modal reasoning model for lightweight agentic tasks.",
         "tools": True,
+        "vision": True,
         "tier": "fast",
     },
     "nvidia/nemotron-3.5-bolt-e4b": {
         "desc": "Ultra-light edge-class MoE (4B active); instant replies & simple tasks.",
         "tools": True,
+        "vision": False,
         "tier": "tiny",
     },
     "poolside/laguna-xs-2.1": {
         "desc": "Poolside 33B MoE (3B active), 256K ctx; tuned specifically for agentic coding.",
         "tools": True,
+        "vision": False,
         "tier": "coding",
     },
     "thinkingmachines/inkling-2-mini": {
-        "desc": "Looped-transformer 26B MoE (~5.4B active); deeper reasoning with fewer tokens.",
+        "desc": "Looped-transformer 26B MoE (~5.4B active); deeper reasoning + vision.",
         "tools": True,
+        "vision": True,
         "tier": "reasoning",
     },
     "thinkingmachines/inkling-2-small": {
         "desc": "Lightweight looped-transformer variant for quick reasoning & code checks.",
         "tools": True,
+        "vision": False,
         "tier": "fast",
     },
     "moonshotai/kimi-k3.1-pro": {
-        "desc": "Flagship Kimi K3.1 Pro, 1M ctx, tools + thinking (may queue during peak load).",
+        "desc": "Flagship Kimi K3.1 Pro, 1M ctx, VLM, tools + thinking (may queue under peak load).",
         "tools": True,
+        "vision": True,
         "tier": "flagship",
     },
     "minimaxai/minimax-m3.1-flash": {
-        "desc": "MiniMax M3.1 Flash, 1M ctx; multi-step agent planning (slower queue/cold-start).",
+        "desc": "MiniMax M3.1 Flash, 1M ctx, VLM; multi-step planning (slower queue/cold-start).",
         "tools": True,
+        "vision": True,
         "tier": "heavy",
     },
     "z-ai/glm-5.3-flash": {
         "desc": "GLM-5.3 Flash 320B MoE (18B active); sparse-attention long-context agent model.",
         "tools": True,
+        "vision": False,
         "tier": "heavy",
     },
     "stepfun-ai/step-5-preview": {
         "desc": "Step-5 Preview 600B MoE (27B active), 1M ctx; strong SWE & analytical work.",
         "tools": True,
+        "vision": False,
         "tier": "heavy",
     },
     "nvidia/ising-calibration-1.5-31b": {
-        "desc": "Specialized 31B model for quantum calibration & scientific plot evaluation.",
+        "desc": "Specialized 31B VLM for quantum calibration & scientific plot evaluation.",
         "tools": True,
+        "vision": True,
         "tier": "niche",
     },
     "nvidia/riva-translate-4b-instruct-v2": {
         "desc": "4B multilingual translation model (chat-only, no tool calling).",
         "tools": False,
+        "vision": False,
         "tier": "niche",
     },
 }
+
+
+def is_vision_model(model_id: str) -> bool:
+    """Return True if model_id is a known vision-language model (VLM)."""
+    mid = (model_id or "").strip()
+    if mid in NVIDIA_MODELS:
+        return bool(NVIDIA_MODELS[mid].get("vision", False))
+    low = mid.lower()
+    return any(tok in low for tok in ("-vl", "_vl", "vision", "vlm", "omni"))
 
 _SKIP_PATTERNS = (
     "embed",
@@ -144,6 +168,7 @@ def fetch_live_models(api_url: str, api_key: str, include_all: bool = False) -> 
             "id": mid,
             "desc": desc,
             "tools": bool(m.get("supports_tools", True)),
+            "vision": bool(m.get("model_type") == "vlm" or is_vision_model(mid)),
             "tier": "live",
             "live": True,
         })

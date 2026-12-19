@@ -1,8 +1,10 @@
 import ast
+import base64
 import datetime
 import difflib
 import html
 import inspect
+import io
 import json
 import math
 import operator
@@ -12,6 +14,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import typing
 
@@ -49,6 +52,22 @@ _ACTIVE_PACKS: set[str] = {"core"}
 _PACKS_VERSION: int = 0
 _SCHEMA_CACHE: tuple[int, list[dict]] | None = None
 _AST_CACHE: dict[tuple[str, str], tuple[int, int, str]] = {}  # (action, abspath) -> (mtime_ns, size, output)
+_PENDING_IMAGES_LOCK = threading.Lock()
+_PENDING_IMAGES: list[tuple[str, str, str]] = []  # (label, mime, b64)
+
+
+def queue_pending_image(label: str, mime: str, b64: str) -> None:
+    with _PENDING_IMAGES_LOCK:
+        _PENDING_IMAGES.append((label, mime, b64))
+
+
+def pop_pending_images() -> list[tuple[str, str, str]]:
+    with _PENDING_IMAGES_LOCK:
+        if not _PENDING_IMAGES:
+            return []
+        items = list(_PENDING_IMAGES)
+        _PENDING_IMAGES.clear()
+        return items
 
 
 def packs_version() -> int:
@@ -786,6 +805,60 @@ def _eval_node(node):
 def calc(expression: str) -> str:
     try:
         return str(_eval_node(ast.parse(expression, mode="eval").body))
+    except Exception as ex:
+        return f"Error: {ex}"
+
+
+@tool("Capture screen/region JPEG for VLM.", pack="util")
+def capture_screen(
+    monitor: int = 1,
+    region: str = "",
+    max_width: int = 1280,
+    quality: int = 75,
+) -> str:
+    from models import is_vision_model
+
+    active_model = str(get_setting().get("model", ""))
+    if not is_vision_model(active_model):
+        return (
+            f"Error: active model '{active_model}' is text-only (vision=no). "
+            "Switch to a VLM (e.g. qwen/qwen4-35b-a3b or nvidia/nemotron-3.5-super-vl-120b-a12b) first."
+        )
+    target_desc = f"region '{region}'" if region.strip() else f"monitor {monitor}"
+    if not _confirm(f"Capture screenshot ({target_desc}) for visual verification?"):
+        return "Cancelled by user."
+    try:
+        import mss
+        from PIL import Image
+
+        with mss.mss() as sct:
+            if region.strip():
+                parts = [int(p.strip()) for p in region.split(",")]
+                if len(parts) != 4:
+                    return "Error: region must be 'x,y,width,height'."
+                rx, ry, rw, rh = parts
+                if rw <= 0 or rh <= 0:
+                    return "Error: region width and height must be > 0."
+                box = {"left": rx, "top": ry, "width": rw, "height": rh}
+            else:
+                idx = max(0, min(int(monitor), len(sct.monitors) - 1))
+                box = sct.monitors[idx]
+            shot = sct.grab(box)
+            img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+
+        mw = max(320, min(int(max_width), 1920))
+        if img.width > mw or img.height > mw:
+            img.thumbnail((mw, mw), Image.Resampling.LANCZOS)
+        q = max(35, min(int(quality), 92))
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=q, optimize=True)
+        raw_bytes = buf.getvalue()
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        label = f"screenshot {img.width}x{img.height} ({target_desc})"
+        queue_pending_image(label, "image/jpeg", b64)
+        return f"Captured {label}, {round(len(raw_bytes) / 1024, 1)} KB JPEG (attached for inspection)."
+    except ImportError as ex:
+        return f"Error: missing imaging library ({ex}). Install mss and Pillow."
     except Exception as ex:
         return f"Error: {ex}"
 

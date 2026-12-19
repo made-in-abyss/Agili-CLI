@@ -2,12 +2,14 @@ from concurrent.futures import ThreadPoolExecutor
 import copy,datetime,os,re,time,json,interface,requests,sys
 from dotenv import load_dotenv
 from requests.adapters import HTTPAdapter
-from tool import TOOL_SCHEMAS, TOOL_REGISTRY, get_schemas, dispatch, is_parallel_safe, packs_version
+from tool import TOOL_SCHEMAS, TOOL_REGISTRY, get_schemas, dispatch, is_parallel_safe, packs_version, pop_pending_images
 from skill import SKILL_SCHEMAS, SKILL_REGISTRY, skill_index
 from mcp_client import MCP_SCHEMAS, MCP_REGISTRY, mcp_manager
+from agent_api import AGENT_SCHEMAS, AGENT_REGISTRY
+from models import is_vision_model
 
-ALL_SCHEMAS = TOOL_SCHEMAS + SKILL_SCHEMAS + MCP_SCHEMAS
-ALL_REGISTRY = {**TOOL_REGISTRY, **SKILL_REGISTRY, **MCP_REGISTRY}
+ALL_SCHEMAS = TOOL_SCHEMAS + SKILL_SCHEMAS + MCP_SCHEMAS + AGENT_SCHEMAS
+ALL_REGISTRY = {**TOOL_REGISTRY, **SKILL_REGISTRY, **MCP_REGISTRY, **AGENT_REGISTRY}
 
 HTTP_SESSION = requests.Session()
 _ADAPTER = HTTPAdapter(pool_connections=4, pool_maxsize=8)
@@ -53,11 +55,14 @@ def sync_runtime_settings():
         "Authorization": f"Bearer {nvidia_key}",
         "Content-Type": "application/json",
     }
+    prev_model = payload.get("model")
     payload["model"] = cfg["model"]
     payload["stream"] = bool(cfg.get("stream", False))
     payload["chat_template_kwargs"]["enable_thinking"] = bool(cfg.get("thinking", True))
     if ctx is not None:
         ctx.max_len = int(cfg["context"]["max_len"])
+        if prev_model != cfg["model"]:
+            ctx.set_system_message(_build_system_prompt())
 
 
 def clear_history():
@@ -192,10 +197,47 @@ def _parse_sse_response(res) -> dict:
 
 
 def _msg_char_len(msg: dict) -> int:
-    c = len(msg.get("content") or "") if "content" in msg else 0
+    c = 0
+    if "content" in msg:
+        content = msg.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict):
+                    if part.get("type") == "text":
+                        c += len(part.get("text") or "")
+                    elif part.get("type") == "image_url":
+                        c += 1500
+        elif isinstance(content, str):
+            c += len(content)
     if "tool_calls" in msg:
         c += len(json.dumps(msg["tool_calls"], separators=(",", ":")))
     return c
+
+
+def _retry_delay(res: requests.Response, attempt: int) -> float:
+    ra = res.headers.get("Retry-After", "").strip()
+    if ra:
+        try:
+            return max(0.5, min(float(ra), 15.0))
+        except ValueError:
+            pass
+    return min(15.0, float(2 ** (attempt + 1)))
+
+
+def _post_with_retry(url: str, req_headers: dict, json_body: dict, timeout: tuple, stream: bool = False, max_retries: int = 2) -> requests.Response:
+    for attempt in range(max_retries + 1):
+        res = HTTP_SESSION.post(url=url, headers=req_headers, json=json_body, timeout=timeout, stream=stream)
+        if res.status_code != 429 or attempt >= max_retries:
+            return res
+        delay = _retry_delay(res, attempt)
+        was_playing = interface.stop_animation()
+        sys.stdout.write(f"{interface.DIM}[rate] HTTP 429, backing off {delay:.1f}s...{interface.RESET}\n")
+        sys.stdout.flush()
+        if was_playing:
+            interface.play_animation()
+        res.close()
+        time.sleep(delay)
+    return res  # pragma: no cover
 
 
 class context_window:
@@ -242,6 +284,24 @@ class context_window:
             self.history.pop()
             if self._msg_lens:
                 self._hist_chars -= self._msg_lens.pop()
+
+    def prune_images(self) -> None:
+        """Replace base64 image_url payloads with lightweight placeholders after inspection."""
+        changed = False
+        for i, msg in enumerate(self.history):
+            content = msg.get("content")
+            if isinstance(content, list) and any(isinstance(p, dict) and p.get("type") == "image_url" for p in content):
+                texts = [p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"]
+                summary = " ".join(t for t in texts if t).strip()
+                msg["content"] = f"{summary} [image omitted after turn]".strip()
+                new_len = _msg_char_len(msg)
+                if i < len(self._msg_lens):
+                    self._hist_chars += new_len - self._msg_lens[i]
+                    self._msg_lens[i] = new_len
+                changed = True
+        if changed and len(self._msg_lens) != len(self.history):
+            self._msg_lens = [_msg_char_len(m) for m in self.history]
+            self._hist_chars = sum(self._msg_lens)
     def compact(self):
         prompt = (
             "You are compressing a conversation into a state record for continued "
@@ -297,11 +357,12 @@ class context_window:
             m for m in (self.history[-keep_n:] if keep_n > 0 else [])
             if "tool_calls" not in m and m["role"] != "tool"
         ]
+        self.prune_images()
         compact_payload = {k: v for k, v in payload.items() if k != "tools"}
         compact_payload["stream"] = False
         compact_payload["messages"] = [*self.build(), {"role": "user", "content": prompt}]
         try:
-            res = HTTP_SESSION.post(url=nvidia_url, headers=headers, json=compact_payload, timeout=TIMEOUT)
+            res = _post_with_retry(nvidia_url, headers, compact_payload, TIMEOUT, stream=False)
             if res.status_code != 200:
                 was_playing = interface.stop_animation()
                 print(f"API error {res.status_code}: {res.text[:200]}")
@@ -330,8 +391,11 @@ ctx = None
 
 
 def _build_system_prompt() -> str:
+    active_model = str(get_setting().get("model", ""))
+    vflag = "yes" if is_vision_model(active_model) else "no"
     parts = [
-        "Be concise and precise. Save long-lived facts with scratchpad before needed. Don't be too cautious. No answer is always better than a wrong answer.",
+        f"Be concise and precise. Model: {active_model} (vision={vflag}). "
+        "Save long-lived facts with scratchpad before needed. No answer is better than a wrong answer.",
         skill_index(),
     ]
     mcp_idx = mcp_manager.server_index()
@@ -355,7 +419,7 @@ def _get_active_tools() -> list[dict]:
     global _CACHED_TOOLS_VER, _CACHED_TOOLS_PAYLOAD
     ver = packs_version()
     if ver != _CACHED_TOOLS_VER:
-        _CACHED_TOOLS_PAYLOAD = get_schemas() + SKILL_SCHEMAS + MCP_SCHEMAS
+        _CACHED_TOOLS_PAYLOAD = get_schemas() + SKILL_SCHEMAS + MCP_SCHEMAS + AGENT_SCHEMAS
         _CACHED_TOOLS_VER = ver
     return _CACHED_TOOLS_PAYLOAD
 
@@ -479,14 +543,15 @@ def chat(content="hi", tier=None, max_steps=None):
                 payload["messages"] = ctx.build()
                 payload["tools"] = _get_active_tools()
                 use_stream = bool(payload.get("stream", False))
-                with HTTP_SESSION.post(
-                    url=nvidia_url,
-                    headers=headers,
-                    json=payload,
-                    timeout=TIMEOUT,
+                with _post_with_retry(
+                    nvidia_url,
+                    headers,
+                    payload,
+                    TIMEOUT,
                     stream=use_stream,
                 ) as res:
                     if res.status_code != 200:
+                        ctx.prune_images()
                         ctx.rollback(n=n_roll)
                         return {"reasoning": "", "content": f"{res.status_code}: {res.text[:200]}"}
                     ctype = res.headers.get("Content-Type", "").lower()
@@ -499,6 +564,7 @@ def chat(content="hi", tier=None, max_steps=None):
                 if not tool_calls:
                     bot_reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
                     bot_content = msg.get("content") or ""
+                    ctx.prune_images()
                     ctx.add("assistant", bot_content)
                     return {"reasoning": bot_reasoning, "content": bot_content}
                 ctx.append_msg({
@@ -514,13 +580,26 @@ def chat(content="hi", tier=None, max_steps=None):
                         "content": result,
                     })
                     n_roll += 1
+                pending_imgs = pop_pending_images()
+                if pending_imgs:
+                    parts: list[dict] = [
+                        {"type": "text", "text": "Attached visual capture(s): " + ", ".join(lbl for lbl, _, _ in pending_imgs)}
+                    ]
+                    for _, mime, b64 in pending_imgs:
+                        parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
+                    ctx.append_msg({"role": "user", "content": parts})
+                    n_roll += 1
         except KeyboardInterrupt:
+            ctx.prune_images()
             ctx.rollback(n=n_roll)
             return{"reasoning": "", "content": "user ended interaction"}
         
+        ctx.prune_images()
         ctx.add("assistant", "max tool steps reached")
         return {"reasoning": "", "content": "max tool steps reached"}
     
     except Exception as e:
-        ctx.rollback(n=n_roll)
+        if ctx is not None:
+            ctx.prune_images()
+            ctx.rollback(n=n_roll)
         return {"reasoning": "", "content": f"\033[33mERROR\033[0m {e}"}
