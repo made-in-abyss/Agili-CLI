@@ -1,5 +1,0 @@
-<resources>
-    <string name="app_name">YouTube Wrapper</string>
-    <string name="background_playback">Background Playback</string>
-    <string name="playing_video">Playing video in background</string>
-</resources>
