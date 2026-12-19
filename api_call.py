@@ -151,6 +151,7 @@ def _parse_sse_response(res) -> dict:
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
     tc_map: dict[int, dict] = {}
+    finish_reason: str | None = None
     for raw_line in res.iter_lines(decode_unicode=False):
         if not raw_line:
             continue
@@ -167,6 +168,8 @@ def _parse_sse_response(res) -> dict:
         choices = chunk.get("choices") or []
         if not choices:
             continue
+        if choices[0].get("finish_reason"):
+            finish_reason = choices[0]["finish_reason"]
         delta = choices[0].get("delta") or {}
         if delta.get("reasoning_content"):
             reasoning_parts.append(delta["reasoning_content"])
@@ -193,6 +196,8 @@ def _parse_sse_response(res) -> dict:
     }
     if tc_map:
         msg["tool_calls"] = [tc_map[i] for i in sorted(tc_map)]
+    if finish_reason:
+        msg["_finish_reason"] = finish_reason
     return msg
 
 
@@ -516,30 +521,59 @@ def _execute_tool_calls(tool_calls: list[dict]) -> list[tuple[str, str]]:
     return results
 
 
+def _announce_continue(idx: int, total: int, reason: str) -> None:
+    was_playing = interface.stop_animation()
+    sys.stdout.write(f"{interface.DIM}[auto-continue {idx}/{total}] {reason}{interface.RESET}\n")
+    sys.stdout.flush()
+    if was_playing:
+        interface.play_animation()
+
+
+def _tool_batch_sig(tool_calls: list[dict]) -> str:
+    items = []
+    for call in tool_calls:
+        fn = call.get("function") or {}
+        items.append((fn.get("name", ""), fn.get("arguments") or "{}"))
+    return json.dumps(items, separators=(",", ":"))
+
+
+def _maybe_compact_ctx() -> None:
+    if ctx.context_len() > ctx.max_len:
+        for attempt in range(3):
+            if ctx.compact():
+                break
+            if attempt < 2:
+                time.sleep(2 ** attempt)
+        else:
+            was_playing = interface.stop_animation()
+            print(f"{interface.YELLOW}WARNING: compaction failed 3x, proceeding with full context{interface.RESET}")
+            if was_playing:
+                interface.play_animation()
+
+
 def chat(content="hi", tier=None, max_steps=None):
     sync_runtime_settings()
     tier = get_setting()["chat"]["tier"] if tier is None else tier
     max_steps = get_setting()["chat"]["max_steps"] if max_steps is None else max_steps
+    auto_continue = bool(get_setting().get("auto_continue", False))
+    max_cont = max(0, int(get_setting().get("chat", {}).get("max_continuations", 3)))
     n_roll = 0
+    continuations = 0
+    steps_used = 0
+    accum_reasoning: list[str] = []
+    accum_content: list[str] = []
+    last_tool_sig: str | None = None
+    repeat_tool_batches = 0
     try:
         if not INITIALIZED:
             init()
-        if ctx.context_len() > ctx.max_len:
-            for attempt in range(3):
-                if ctx.compact():
-                    break
-                if attempt < 2:
-                    time.sleep(2 ** attempt)
-            else:
-                was_playing = interface.stop_animation()
-                print(f"{interface.YELLOW}WARNING: compaction failed 3x, proceeding with full context{interface.RESET}")
-                if was_playing:
-                    interface.play_animation()
+        _maybe_compact_ctx()
 
         ctx.add("user", content=content)
-        n_roll+=1
+        n_roll += 1
         try:
-            for _ in range(0,max_steps):
+            while steps_used < max_steps:
+                steps_used += 1
                 sync_runtime_settings()
                 payload["messages"] = ctx.build()
                 payload["tools"] = _get_active_tools()
@@ -558,16 +592,59 @@ def chat(content="hi", tier=None, max_steps=None):
                     ctype = res.headers.get("Content-Type", "").lower()
                     if use_stream or "text/event-stream" in ctype:
                         msg = _parse_sse_response(res)
+                        finish_reason = msg.pop("_finish_reason", None)
                     else:
                         res.encoding = "utf-8"
-                        msg = res.json()["choices"][0]["message"]
+                        choice = res.json()["choices"][0]
+                        msg = choice["message"]
+                        finish_reason = choice.get("finish_reason")
                 tool_calls = msg.get("tool_calls")
                 if not tool_calls:
                     bot_reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
                     bot_content = msg.get("content") or ""
+                    if bot_reasoning:
+                        accum_reasoning.append(bot_reasoning)
+                    if bot_content:
+                        accum_content.append(bot_content)
+
+                    # 1) Output truncated by token limit
+                    if finish_reason == "length":
+                        if auto_continue and continuations < max_cont:
+                            continuations += 1
+                            _announce_continue(continuations, max_cont, "truncated (length), continuing...")
+                            if bot_content:
+                                ctx.add("assistant", bot_content)
+                                n_roll += 1
+                            ctx.add("user", "Continue strictly from where you stopped without repeating.")
+                            n_roll += 1
+                            if steps_used >= max_steps:
+                                steps_used = max(0, max_steps - 1)
+                            continue
+                        if not auto_continue and bot_content:
+                            accum_content.append("\n\n[truncated -- enable /auto_continue to resume automatically]")
+
+                    # 2) Empty final reply (common on reasoning models after tool calls)
+                    elif not bot_content.strip() and auto_continue and continuations < max_cont:
+                        continuations += 1
+                        _announce_continue(continuations, max_cont, "empty reply, requesting final answer...")
+                        ctx.add("user", "Provide your final response to the user now.")
+                        n_roll += 1
+                        if steps_used >= max_steps:
+                            steps_used = max(0, max_steps - 1)
+                        continue
+
                     ctx.prune_images()
+                    final_content = "".join(accum_content)
                     ctx.add("assistant", bot_content)
-                    return {"reasoning": bot_reasoning, "content": bot_content}
+                    return {"reasoning": "\n".join(accum_reasoning), "content": final_content}
+
+                sig = _tool_batch_sig(tool_calls)
+                if sig == last_tool_sig:
+                    repeat_tool_batches += 1
+                else:
+                    last_tool_sig = sig
+                    repeat_tool_batches = 0
+
                 ctx.append_msg({
                     "role": "assistant",
                     "content": msg.get("content") or "",
@@ -590,15 +667,30 @@ def chat(content="hi", tier=None, max_steps=None):
                         parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
                     ctx.append_msg({"role": "user", "content": parts})
                     n_roll += 1
+
+                # 3) Hit max_steps mid-tool-loop -> bounded auto-continue with anti-loop guard
+                if steps_used >= max_steps:
+                    if auto_continue and continuations < max_cont:
+                        if repeat_tool_batches >= 2:
+                            ctx.prune_images()
+                            note = "max tool steps reached (auto-continue stopped: repeated identical tool call loop)"
+                            ctx.add("assistant", note)
+                            return {"reasoning": "\n".join(accum_reasoning), "content": note}
+                        continuations += 1
+                        _maybe_compact_ctx()
+                        _announce_continue(continuations, max_cont, "max tool steps reached, continuing...")
+                        ctx.add("user", "Continue finishing the current task from where you left off. Do not repeat completed steps.")
+                        n_roll += 1
+                        steps_used = 0
         except KeyboardInterrupt:
             ctx.prune_images()
             ctx.rollback(n=n_roll)
             return{"reasoning": "", "content": "user ended interaction"}
-        
+
         ctx.prune_images()
         ctx.add("assistant", "max tool steps reached")
-        return {"reasoning": "", "content": "max tool steps reached"}
-    
+        return {"reasoning": "\n".join(accum_reasoning), "content": "max tool steps reached"}
+
     except Exception as e:
         if ctx is not None:
             ctx.prune_images()

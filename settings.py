@@ -13,11 +13,11 @@ DEFAULTS = {
     "allow_all": False,
     "auto_continue": False,
     "show_thinking": True,
-    "timeout_connect": 45,
-    "timeout_read": 200,
-    "chat": {"tier": 1, "max_steps": 12},
-    "context": {"max_len": 30000, "compact_recent_keep": 2},
-    "output": {"max_out": 10000},
+    "timeout_connect": 60,
+    "timeout_read": 500,
+    "chat": {"tier": 1, "max_steps": 12, "max_continuations": 3},
+    "context": {"max_len": 50000, "compact_recent_keep": 2},
+    "output": {"max_out": 15000},
     "scratchpad": {"path": ".agili_notes.json"},
     "commands": [
         "/help",
@@ -30,6 +30,7 @@ DEFAULTS = {
         "/show_thinking",
         "/animation",
         "/allow_all",
+        "/auto_continue",
         "/clear",
         "/save_chat",
         "/load_chat",
@@ -46,12 +47,13 @@ SETTING_SPECS: dict[str, tuple[type, str]] = {
     "thinking": (bool, "Enable model reasoning/thinking mode (true/false)"),
     "animation": (bool, "Show spinner animation while waiting (true/false)"),
     "allow_all": (bool, "Skip confirmation prompts for writes/commands (true/false)"),
-    "auto_continue": (bool, "Auto-continue flag (true/false)"),
+    "auto_continue": (bool, "Auto-continue on length/empty/max_steps (true/false)"),
     "show_thinking": (bool, "Display model reasoning block above replies (true/false)"),
     "timeout_connect": (int, "HTTP connect timeout in seconds (>=1)"),
     "timeout_read": (int, "HTTP read timeout in seconds (>=1)"),
     "chat.tier": (int, "Chat tier setting"),
     "chat.max_steps": (int, "Max tool-calling steps per turn (>=1)"),
+    "chat.max_continuations": (int, "Max auto-continue rounds when enabled (>=0)"),
     "context.max_len": (int, "Character threshold before auto-compaction (>=1000)"),
     "context.compact_recent_keep": (int, "Recent non-tool messages preserved on compact (>=0)"),
     "output.max_out": (int, "Max characters per tool output (>=200)"),
@@ -158,6 +160,8 @@ def set_setting_value(key: str, raw_value: str):
             raise ValueError("'context.max_len' must be >= 1000")
         if key == "context.compact_recent_keep" and parsed < 0:
             raise ValueError("'context.compact_recent_keep' must be >= 0")
+        if key == "chat.max_continuations" and parsed < 0:
+            raise ValueError("'chat.max_continuations' must be >= 0")
         if key == "output.max_out" and parsed < 200:
             raise ValueError("'output.max_out' must be >= 200")
     elif expected_type is list:

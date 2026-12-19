@@ -356,6 +356,7 @@ COMMANDS = [
     {"cmd": "/show_thinking", "desc": "Toggle displaying model reasoning blocks", "tab_insert": "/show_thinking", "needs_arg": False},
     {"cmd": "/animation", "desc": "Toggle waiting spinner animation", "tab_insert": "/animation", "needs_arg": False},
     {"cmd": "/allow_all", "desc": "Toggle auto-approving file & command prompts", "tab_insert": "/allow_all", "needs_arg": False},
+    {"cmd": "/auto_continue", "desc": "Toggle auto-continue on truncation/empty/max_steps", "tab_insert": "/auto_continue", "needs_arg": False},
     {"cmd": "/clear", "desc": "Clear conversation history", "tab_insert": "/clear", "needs_arg": False},
     {"cmd": "/save_chat", "desc": "Save ctx.history to chats/<name>.json", "tab_insert": "/save_chat ", "needs_arg": True},
     {"cmd": "/load_chat", "desc": "Load ctx.history from chats/<name>.json", "tab_insert": "/load_chat ", "needs_arg": True},
@@ -719,7 +720,7 @@ def command_fit(msg: str) -> bool:
     if cmd == "/config":
         _print_settings()
         return True
-    if cmd in ("/thinking", "/show_thinking", "/animation", "/allow_all"):
+    if cmd in ("/thinking", "/show_thinking", "/animation", "/allow_all", "/auto_continue"):
         _toggle_bool_setting(cmd[1:])
         return True
     if cmd == "/clear":

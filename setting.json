@@ -8,18 +8,19 @@
   "allow_all": true,
   "auto_continue": false,
   "show_thinking": true,
-  "timeout_connect": 45,
-  "timeout_read": 200,
+  "timeout_connect": 60,
+  "timeout_read": 500,
   "chat": {
     "tier": 1,
-    "max_steps": 30
+    "max_steps": 30,
+    "max_continuations": 3
   },
   "context": {
     "max_len": 80000,
     "compact_recent_keep": 2
   },
   "output": {
-    "max_out": 6000
+    "max_out": 15000
   },
   "scratchpad": {
     "path": ".agili_notes.json"
@@ -35,6 +36,7 @@
     "/show_thinking",
     "/animation",
     "/allow_all",
+    "/auto_continue",
     "/clear",
     "/save_chat",
     "/load_chat",
