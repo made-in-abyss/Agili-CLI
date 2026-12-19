@@ -395,7 +395,8 @@ def _build_system_prompt() -> str:
     vflag = "yes" if is_vision_model(active_model) else "no"
     parts = [
         f"Be concise and precise. Model: {active_model} (vision={vflag}). "
-        "Save long-lived facts with scratchpad before needed. No answer is better than a wrong answer.",
+        "Save long-lived facts with scratchpad before needed. No answer is better than a wrong answer. "
+        "Before acting on any non-trivial task, check Skills below and call skill(action='load', name=...) for every relevant skill in your FIRST turn alongside discovery calls, then follow them.",
         skill_index(),
     ]
     mcp_idx = mcp_manager.server_index()

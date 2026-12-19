@@ -90,7 +90,7 @@ def skill_index() -> str:
     if _INDEX_CACHE is not None and _INDEX_CACHE[0] == sig:
         return _INDEX_CACHE[1]
 
-    lines = ["Skills (call `skill` load before following):"]
+    lines = ["Skills (REQUIRED: load matching skill(s) BEFORE acting; batch with your first tool calls):"]
     for fn, path, _, _ in entries:
         name = fn[:-3]
         desc, _ = _parse_skill(path)

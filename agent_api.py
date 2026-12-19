@@ -65,7 +65,8 @@ def _build_minion_system() -> str:
     parts = [
         "You are a focused sub-agent executing ONE delegated task for a parent LLM. "
         "Be concise, precise, and factual; report only the final answer/evidence with no fluff. "
-        "No answer is better than a wrong answer.",
+        "No answer is better than a wrong answer. "
+        "Check Skills below and load any matching skill(s) in your FIRST turn alongside discovery calls.",
         skill_index(),
     ]
     mcp_idx = mcp_manager.server_index()
