@@ -15,7 +15,7 @@ DEFAULTS = {
     "show_thinking": True,
     "timeout_connect": 60,
     "timeout_read": 500,
-    "chat": {"tier": 1, "max_steps": 12, "max_continuations": 3},
+    "chat": {"tier": 1, "max_steps": 12, "max_continuations": 10, "progress_interval":60},
     "context": {"max_len": 50000, "compact_recent_keep": 2},
     "output": {"max_out": 15000},
     "scratchpad": {"path": ".agili_notes.json"},
