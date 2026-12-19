@@ -1,7 +1,15 @@
+![Agili-CLI](agili.png)
 # ***Agili-CLI***
 
 Agili-CLI is a homemade harness CLI for AI models, proven to be extremely lightweight and optimized through rigorous benchmarks while being **free**.
 >Made to be customizable, go wild.
+
+## Attributes
+- Lightweight
+- Skills modularity
+- Unrestricted
+- Free
+- Customizable
 ## How to use
 
 1. Clone: `git clone https://github.com/made-in-abyss/Agili-CLI`

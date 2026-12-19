@@ -401,6 +401,7 @@ def _build_system_prompt() -> str:
     parts = [
         f"Be concise and precise. Model: {active_model} (vision={vflag}). "
         "Save long-lived facts with scratchpad before needed. No answer is better than a wrong answer. "
+        "You are an AI agent, living on an CLIm known as Agili-CLI."
         "Before acting on any non-trivial task, check Skills below and call skill(action='load', name=...) for every relevant skill in your FIRST turn alongside discovery calls, then follow them.",
         skill_index(),
     ]
